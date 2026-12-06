@@ -4,6 +4,7 @@ import json
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import test_free_games
@@ -153,6 +154,32 @@ class NotifyTargetsTest(unittest.TestCase):
         group_id, message = plugin._last_bot.calls[0]
         self.assertEqual(group_id, 100)
         self.assertEqual(message[0].text, "payload")
+
+    def test_qq_official_cold_group_skips_send_and_keeps_other_targets(self):
+        qq_group = self._target("qq-a:GroupMessage:bot_100")
+        other = self._target("qq-b:GroupMessage:100")
+        for adapter_name in ("qq_official", "qq_official_webhook"):
+            with self.subTest(adapter=adapter_name):
+                plugin = self._make_plugin()
+                context = SendContext([True, True])
+                qq = SimpleNamespace(
+                    meta=lambda: SimpleNamespace(name=adapter_name),
+                    _session_scene={},
+                    _session_last_message_id={},
+                    _allow_group_proactive_send=True,
+                )
+                context.get_platform_inst = lambda platform_id: qq if platform_id == "qq-a" else None
+                plugin.context = context
+
+                cold = asyncio.run(plugin._push_chain([qq_group, other], self._chain()))
+                self.assertEqual(cold.failed, [qq_group])
+                self.assertEqual(cold.succeeded, [other])
+                self.assertEqual([session for session, _ in context.calls], [other.umo])
+
+                qq._session_scene["100"] = "group"
+                warm = asyncio.run(plugin._push_chain([qq_group], self._chain()))
+                self.assertEqual(warm.succeeded, [qq_group])
+                self.assertEqual([session for session, _ in context.calls], [other.umo, qq_group.umo])
 
     def test_bot_fallback_rejects_full_mismatch_and_non_numeric(self):
         cases = [
@@ -686,7 +713,7 @@ class NotifyContractTest(unittest.TestCase):
             "notify_umos 中的目标优先",
             "新旧目标规范化为 UMO 后保序去重",
             "主动消息能否发送取决于对应平台适配器的能力",
-            "AstrBot 的 QQ 官方 API 适配器不支持该主动发送接口",
+            "QQ 官方和 QQ 官方 Webhook 的群目标需要已建立的群路由或已缓存的消息 ID",
             "文本只补发给该图片失败目标",
             "全部目标均发送失败时，插件保留本轮轮询状态",
             "手动查询仍限群聊",
@@ -699,8 +726,8 @@ class NotifyContractTest(unittest.TestCase):
         metadata = (ROOT / "metadata.yaml").read_text(
             encoding="utf-8"
         )
-        self.assertIn("## v1.2.10", changelog)
-        self.assertIn("version: v1.2.10", metadata)
+        self.assertIn("## v1.2.11", changelog)
+        self.assertIn("version: v1.2.11", metadata)
 
 
 if __name__ == "__main__":
