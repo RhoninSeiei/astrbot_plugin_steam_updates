@@ -75,7 +75,7 @@ class SubscriptionPollingMixin:
         workshop_ids = list(dict.fromkeys(a for p in enabled for a in p.workshop))
         count = max(self._get_max_days(), 50)
         fetched, failures = await self._fetch_news_for_appids(
-            appids, count, only_today=True
+            appids, count, only_today=False
         )
         workshop_items = (
             await self._fetch_workshop_news_items(workshop_ids) if workshop_ids else []
@@ -85,8 +85,16 @@ class SubscriptionPollingMixin:
             if any(p.free_games for p in enabled)
             else None
         )
+        # Use elapsed time rather than calendar days so delayed announcements
+        # can still be delivered after midnight. Expired items are remembered
+        # independently of delivery success, without generating a payload.
+        cutoff = time.time() - 24 * 60 * 60
         recent = {
-            a: self._filter_recent_days(items, self._get_max_days())
+            a: [item for item in items if item.date >= cutoff]
+            for a, items in fetched.items()
+        }
+        expired = {
+            a: [item.gid for item in items if item.date < cutoff]
             for a, items in fetched.items()
         }
         state = self._load_state()
@@ -160,12 +168,22 @@ class SubscriptionPollingMixin:
                     known = self._decode_news_seen_state(state.get(key, ""))
                     state[key] = self._encode_seen_gids([i.gid for i in items] + known)
                 seen = self._target_news_seen_gids(state, target, appid, items)
+                # Preserve window records first; a set is only for membership.
+                # Expired history must never evict a recent delivery receipt.
+                known = self._decode_news_seen_state(state.get(key, ""))
+                remembered = (
+                    [item.gid for item in items if item.gid in seen]
+                    + known + expired.get(appid, [])
+                )
+                if expired.get(appid):
+                    state[key] = self._encode_seen_gids(remembered)
+                    seen.update(expired[appid])
                 state[ready] = "1"
                 new = [i for i in items if i.gid not in seen]
                 if new:
                     pending[appid] = new
                     acknowledgements[key] = self._encode_seen_gids(
-                        [i.gid for i in new] + list(seen)
+                        [i.gid for i in new] + remembered
                     )
 
             free_ack = {}

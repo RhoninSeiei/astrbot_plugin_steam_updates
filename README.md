@@ -48,7 +48,7 @@
 - **逐条公告配图**（[@RhoninSeiei](https://github.com/RhoninSeiei)）：优先显示每条公告正文中的首张有效图片，失败时自动尝试后续候选并回退游戏头图
 - **过滤第三方媒体文章**：保留 Steam 官方公告跳转链接，即使 API 标记为 `is_external_url`；继续排除第三方媒体的外部文章
 - **卡片/文本**：两种输出模式可选
-- **无更新静默**：当天无更新不推送
+- **无更新静默**：自动推送使用滚动 24 小时窗口，超过窗口的公告只写入去重缓存。QQ 官方群路由未就绪时，路由恢复后只补推失败会话；发送结果未知时不会自动重投。
 - **限时免费领取活动**（[@RhoninSeiei](https://github.com/RhoninSeiei)）：支持将当前仍可领取的 Steam 游戏作为独立分区“限时免费领取”并入游戏更新推送
 - **创意工坊订阅监控**：支持轮询 Workshop PublishedFileID，发现更新时间变化后推送，支持查询非公开创意工坊内容
 
@@ -467,6 +467,15 @@ python tests/smoke_core.py
 
 > [!NOTE]
 > 该脚本验证插件能否导入真实 AstrBot 接口、订阅指令参数解析，以及原生配置模板的读取和保存回读，它不连接真实平台，也不验证实际消息投递
+
+在已安装 AstrBot 依赖的隔离 Python 环境中，可用官方 `v4.30.3` 源码复验群路由、管理页、跨日补推和回执去重。
+
+```bash
+qa_data=$(mktemp -d)
+ASTRBOT_ROOT="$qa_data" PYTHONPATH=/path/to/astrbot-v4.30.3 python -B tests/smoke_compat_430.py
+```
+
+该脚本使用临时数据与合成 SDK 回执。加载支持显式回执的 AstrBot 源码时，同一用例也会验证明确失败与未知结果的区别。
 
 ---
 

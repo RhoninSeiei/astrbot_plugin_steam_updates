@@ -34,6 +34,12 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
             self.plugin = self.main.SteamUpdatePush(None, self.config)
         self.webui = self.web_module.SteamUpdatesWebUI(self.plugin)
 
+    async def _save_current_settings(self, webui=None):
+        webui = webui or self.webui
+        current = (await webui.settings())["payload"]["data"]
+        self.request.payload["revision"] = current["revision"]
+        return await webui.save_settings()
+
     async def test_settings_hide_secrets_and_write_flat_config(self):
         result = await self.webui.settings()
         data = result["payload"]["data"]
@@ -48,7 +54,7 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                 }
             }
         }
-        result = await self.webui.save_settings()
+        result = await self._save_current_settings()
         self.assertEqual(result["status_code"], 200)
         self.assertEqual(self.config["steam_appids"], ["730", "570"])
         self.assertEqual(self.config["steam_web_api_key"], "secret")
@@ -72,7 +78,7 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                 "game_updates": {"steam_appids": ["570"], "steam_web_api_key": ""},
             }
         }
-        result = await webui.save_settings()
+        result = await self._save_current_settings(webui)
         self.assertEqual(result["status_code"], 200)
         self.assertFalse(config["basic_settings"]["enable_push"])
         self.assertEqual(config["game_updates"]["steam_appids"], ["570"])
@@ -86,7 +92,7 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                 "game_updates": {"steam_appids": ["not-an-appid"]},
             }
         }
-        result = await self.webui.save_settings()
+        result = await self._save_current_settings()
         self.assertEqual(result["status_code"], 400)
         self.assertTrue(self.config["enable_push"])
         self.assertNotIn("steam_appids", self.config["game_updates"] if "game_updates" in self.config else {})
@@ -159,7 +165,7 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                 }
             }
         }
-        result = await self.webui.save_settings()
+        result = await self._save_current_settings()
         self.assertEqual(result["status_code"], 200)
         saved = self.config["subscription_settings"]["sessions"][0]
         self.assertEqual(saved["steam_appids"], ["570"])
@@ -171,7 +177,7 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
             "groups": {"game_updates": {"steam_web_api_key": ""}},
             "clear_secrets": ["steam_web_api_key"],
         }
-        result = await self.webui.save_settings()
+        result = await self._save_current_settings()
         self.assertEqual(result["status_code"], 200)
         self.assertEqual(self.config["steam_web_api_key"], "")
         self.assertEqual(self.config.saved["steam_web_api_key"], "")
@@ -185,7 +191,7 @@ class WebUITest(unittest.IsolatedAsyncioTestCase):
                 }
             }
         }
-        result = await self.webui.save_settings()
+        result = await self._save_current_settings()
         self.assertEqual(result["status_code"], 400)
         self.assertNotIn("manual_query_game_command", self.config)
 

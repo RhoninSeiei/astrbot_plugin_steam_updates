@@ -1,11 +1,13 @@
 from __future__ import annotations
 
 import base64
+import hashlib
 import json
 import re
 from copy import deepcopy
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from astrbot.api.web import error_response, json_response, request
 
@@ -19,6 +21,7 @@ _PLUGIN_ID = "astrbot_plugin_steam_updates"
 class SteamUpdatesWebUI:
     def __init__(self, plugin: Any) -> None:
         self.plugin = plugin
+        self._revision_seed = uuid4().bytes
         self.schema_path = Path(__file__).resolve().parents[1] / "_conf_schema.json"
 
     def register(self) -> None:
@@ -199,42 +202,59 @@ class SteamUpdatesWebUI:
             for key in _SECRET_KEYS:
                 if key in group["values"]:
                     group["values"][key] = ""
-        return json_response({"data": {"groups": groups, "secrets": secrets}})
+        return json_response({"data": {
+            "groups": groups, "secrets": secrets, "revision": self._settings_revision(),
+        }})
+
+    def _settings_revision(self) -> str:
+        settings = json.dumps(self.plugin.config, sort_keys=True, ensure_ascii=False)
+        return hashlib.sha256(self._revision_seed + settings.encode()).hexdigest()
+
+    def _active(self) -> bool:
+        return not self.plugin._stop_event.is_set() and (
+            self.plugin.context is None
+            or bool(self.plugin._poll_instance_token) and self.plugin._is_current_poll_instance()
+        )
 
     async def save_settings(self):
         body = await request.json(default={})
         if not isinstance(body, dict) or not isinstance(body.get("groups"), dict):
             return error_response("请求配置格式无效")
-        snapshot = deepcopy(dict(self.plugin.config))
-        try:
-            schema = self._schema()
-            groups = body["groups"]
-            unknown_groups = set(groups) - set(schema)
-            if unknown_groups:
-                return error_response("包含未知配置组")
+        async with self.plugin._subscription_edit_lock:
+            if not self._active():
+                return error_response("插件正在重载，请刷新后重试", status_code=409)
+            if body.get("revision") != self._settings_revision():
+                return error_response("配置已更新，请重新加载后再保存", status_code=409)
             snapshot = deepcopy(dict(self.plugin.config))
-            for group_name, values in groups.items():
-                if group_name == "subscription_settings":
-                    self._validate_sessions(values)
-                    continue
-                group_schema = schema.get(group_name)
-                if (
-                    not isinstance(values, dict)
-                    or not isinstance(group_schema, dict)
-                    or not isinstance(group_schema.get("items"), dict)
-                ):
-                    raise ValueError(f"{group_name} 配置格式无效")
-                self._validate_group(group_name, values, group_schema["items"], body)
-            self._apply_secret_changes(body)
-            self.plugin.config.save_config()
-        except (ValueError, TypeError) as exc:
-            self._restore_config(snapshot)
-            return error_response(str(exc))
-        except Exception as exc:
-            self._restore_config(snapshot)
-            self.plugin._log_warn("webui", "configuration save failed", error=exc)
-            return error_response("配置保存失败，原配置已恢复", status_code=500)
-        return json_response({"data": {"saved": True}})
+            try:
+                schema = self._schema()
+                groups = body["groups"]
+                unknown_groups = set(groups) - set(schema)
+                if unknown_groups:
+                    return error_response("包含未知配置组")
+                snapshot = deepcopy(dict(self.plugin.config))
+                for group_name, values in groups.items():
+                    if group_name == "subscription_settings":
+                        self._validate_sessions(values)
+                        continue
+                    group_schema = schema.get(group_name)
+                    if (
+                        not isinstance(values, dict)
+                        or not isinstance(group_schema, dict)
+                        or not isinstance(group_schema.get("items"), dict)
+                    ):
+                        raise ValueError(f"{group_name} 配置格式无效")
+                    self._validate_group(group_name, values, group_schema["items"], body)
+                self._apply_secret_changes(body)
+                self.plugin.config.save_config()
+            except (ValueError, TypeError) as exc:
+                self._restore_config(snapshot)
+                return error_response(str(exc))
+            except Exception as exc:
+                self._restore_config(snapshot)
+                self.plugin._log_warn("webui", "configuration save failed", error=exc)
+                return error_response("配置保存失败，原配置已恢复", status_code=500)
+            return json_response({"data": {"saved": True}})
 
     def _restore_config(self, snapshot: dict[str, Any]) -> None:
         try:
@@ -494,6 +514,8 @@ class SteamUpdatesWebUI:
         if not _LANGUAGE_RE.fullmatch(language):
             return error_response("语言代码格式无效")
         language = language.lower()
+        if not self._active():
+            return error_response("插件正在重载，请刷新后重试", status_code=409)
         manual_map = self._read_manual_appid_map()
         names = manual_map.get(appid)
         if not isinstance(names, dict):
@@ -580,6 +602,8 @@ class SteamUpdatesWebUI:
         )
 
     async def delete_cover(self, appid: str):
+        if not self._active():
+            return error_response("插件正在重载，请刷新后重试", status_code=409)
         if not _APPID_RE.fullmatch(str(appid)):
             return error_response("AppID 必须是数字")
         directory = self.plugin._app_header_dir.resolve()

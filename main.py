@@ -145,6 +145,7 @@ class SteamUpdatePush(SubscriptionPollingMixin, SubscriptionMixin, Star):
         self._news_query_semaphore_limit: int | None = None
         self._poll_task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
+        self._subscription_edit_lock = asyncio.Lock()
         self._last_platform_id: str | None = None
         self._last_bot: Any | None = None
         self._appid_name_map: dict[str, Any] | None = None
@@ -172,7 +173,7 @@ class SteamUpdatePush(SubscriptionPollingMixin, SubscriptionMixin, Star):
             "last_error": "",
             "next_run": None,
         }
-        if context is not None:
+        if callable(getattr(context, "register_web_api", None)):
             from .webui import SteamUpdatesWebUI
 
             self._webui = SteamUpdatesWebUI(self)
@@ -190,6 +191,7 @@ class SteamUpdatePush(SubscriptionPollingMixin, SubscriptionMixin, Star):
         self._stop_event.set()
         if self._poll_task:
             self._poll_task.cancel()
+            await asyncio.gather(self._poll_task, return_exceptions=True)
         for task in self._llm_inflight.values():
             task.cancel()
         self._llm_inflight.clear()
@@ -5081,7 +5083,39 @@ class SteamUpdatePush(SubscriptionPollingMixin, SubscriptionMixin, Star):
             target_index,
             legacy=bool(target.legacy_group_id),
         )
+        awaiting_receipt = False
         try:
+            receipt_capable = False
+            get_platform = getattr(self.context, "get_platform_inst", None)
+            platform = get_platform(target.platform_id) if callable(get_platform) else None
+            if platform is not None and platform.meta().name in {
+                "qq_official", "qq_official_webhook",
+            }:
+                supports_receipt = getattr(self.context, "supports_proactive_send_receipt", None)
+                receipt_capable = (
+                    callable(supports_receipt) and supports_receipt(target.umo) is True
+                )
+                _, message_type, session_id = target.umo.split(":", 2)
+                if message_type == "GroupMessage" and not receipt_capable:
+                    # Stock AstrBot can count a skipped QQ send as a matched adapter.
+                    scenes = getattr(platform, "_session_scene", None)
+                    message_ids = getattr(platform, "_session_last_message_id", None)
+                    group_id = session_id.rsplit("_", 1)[-1]
+                    if isinstance(scenes, dict) and isinstance(message_ids, dict):
+                        proactive = (
+                            scenes.get(group_id) == "group"
+                            and getattr(platform, "_allow_group_proactive_send", False)
+                        )
+                        if not proactive and not message_ids.get(group_id):
+                            self._log_warn("send", "QQ Official group route unavailable", **fields)
+                            return False
+                if (
+                    self._cfg("qq_official_plain_text", False)
+                    and chain.chain
+                    and all(isinstance(item, Plain) for item in chain.chain)
+                ):
+                    chain = chain.derive(list(chain.chain)).use_markdown(False)
+            awaiting_receipt = receipt_capable
             sent = await self.context.send_message(
                 session=target.umo,
                 message_chain=chain,
@@ -5089,6 +5123,8 @@ class SteamUpdatePush(SubscriptionPollingMixin, SubscriptionMixin, Star):
             if sent is True:
                 self._log_debug("send", "via session", **fields)
                 return True
+            if awaiting_receipt and sent is False:
+                return False
             self._log_warn(
                 "send",
                 "session returned non-confirming result",
@@ -5097,6 +5133,8 @@ class SteamUpdatePush(SubscriptionPollingMixin, SubscriptionMixin, Star):
             )
             return None
         except NotImplementedError:
+            if awaiting_receipt:
+                return None
             self._log_debug("send", "session route not implemented", **fields)
         except Exception as exc:
             self._log_warn(

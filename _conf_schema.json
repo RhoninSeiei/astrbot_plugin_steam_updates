@@ -48,6 +48,12 @@
         "type": "string",
         "default": "schinese",
         "hint": "例如 schinese / english / japanese"
+      },
+      "qq_official_plain_text": {
+        "description": "QQ 官方主动推送使用纯文本",
+        "type": "bool",
+        "default": false,
+        "hint": "作用于 QQ 官方和 QQ 官方 Webhook 的文字推送。关闭时沿用适配器默认格式。"
       }
     }
   },

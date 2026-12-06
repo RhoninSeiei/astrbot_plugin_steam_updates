@@ -491,7 +491,7 @@
       }
     });
     const clearSecrets = [...document.querySelectorAll("[data-clear-secret]:checked")].map((item) => item.dataset.clearSecret);
-    return { groups, clear_secrets: clearSecrets };
+    return { groups, clear_secrets: clearSecrets, revision: state.settings.revision };
   }
 
   async function loadDashboard() {
