@@ -51,6 +51,99 @@
       }
     }
   },
+  "subscription_settings": {
+    "description": "按群聊/会话设置推送",
+    "type": "object",
+    "hint": "未添加群聊/会话时使用上方全局设置；添加后仅按下方卡片推送，不在列表中的会话不会收到消息；免费领取和创意工坊仍受各自的全局开关控制",
+    "items": {
+      "sessions": {
+        "type": "template_list",
+        "description": "群聊/会话列表",
+        "default": [],
+        "templates": {
+          "session": {
+            "name": "群聊/会话设置",
+            "display_item": "umo",
+            "items": {
+              "label": {
+                "description": "备注名称",
+                "type": "string",
+                "default": "",
+                "hint": "方便识别这张设置卡片，不影响消息推送"
+              },
+              "baseline_token": {
+                "description": "恢复订阅基线标识",
+                "type": "string",
+                "default": "",
+                "invisible": true
+              },
+              "umo": {
+                "description": "群聊/会话标识",
+                "type": "string",
+                "default": "",
+                "hint": "发送 /sid 获取后粘贴完整内容；同一个群聊/会话只添加一次，重复时仅第一条设置生效"
+              },
+              "enabled": {
+                "description": "开启此处推送",
+                "type": "bool",
+                "default": true,
+                "hint": "关闭后暂停此群聊/会话的自动推送，设置会保留"
+              },
+              "steam_appids": {
+                "description": "订阅的 Steam 游戏",
+                "type": "list",
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "hint": "填写 Steam 游戏 AppID，此列表会替代上方全局游戏列表；留空表示不订阅游戏，最多添加100个"
+              },
+              "workshop_item_ids": {
+                "description": "订阅的创意工坊条目",
+                "type": "list",
+                "default": [],
+                "items": {
+                  "type": "string"
+                },
+                "hint": "填写创意工坊条目 ID，此列表会替代上方全局列表；还需开启全局创意工坊推送"
+              },
+              "free_games_mode": {
+                "description": "限时免费领取通知",
+                "type": "string",
+                "default": "inherit",
+                "options": [
+                  "inherit",
+                  "on",
+                  "off"
+                ],
+                "labels": [
+                  "继承全局",
+                  "开启",
+                  "关闭"
+                ],
+                "hint": "选择是否在此群聊/会话推送限时免费游戏；全局开关关闭时不会推送"
+              },
+              "message_mode": {
+                "description": "消息显示方式",
+                "type": "string",
+                "default": "inherit",
+                "options": [
+                  "inherit",
+                  "card",
+                  "text"
+                ],
+                "labels": [
+                  "继承全局",
+                  "图片卡片",
+                  "文字"
+                ]
+              }
+            }
+          }
+        }
+      }
+    }
+  },
   "game_updates": {
     "description": "游戏更新查询",
     "type": "object",
@@ -82,13 +175,25 @@
         "description": "启用 Steam Feed 回退",
         "type": "bool",
         "default": true,
-        "hint": "当 Steam News API 失败或无数据时，自动回退到 Steam 商店 Feed"
+        "hint": "当 Steam News API 失败或无数据时，自动回退到 Steam Feed 兜底"
       },
       "feed_timeout_sec": {
         "description": "Feed 回退请求超时(秒)",
         "type": "int",
         "default": 10,
         "hint": "仅在启用回退时生效，建议范围 3-60"
+      },
+      "game_query_concurrency": {
+        "description": "游戏新闻最大并发查询数",
+        "type": "int",
+        "default": 4,
+        "hint": "同时查询多个游戏新闻的最大数量，建议范围 1-8"
+      },
+      "appdetails_retry_attempts": {
+        "description": "AppID 名称查询最大尝试次数",
+        "type": "int",
+        "default": 3,
+        "hint": "appdetails 查询失败后的最大尝试次数，范围 1-5，每次重试间隔 2 秒"
       }
     }
   },
@@ -101,7 +206,7 @@
         "description": "启用限时免费领取活动",
         "type": "bool",
         "default": false,
-        "hint": "开启后会查询当前仍可领取的 Steam 游戏，并作为独立分区附在游戏更新后面"
+        "hint": "全局免费领取总开关：关闭时任何会话卡片都不能推送；开启后再由会话卡片的免费领取选项控制各会话"
       },
       "free_games_manual_only_when_no_news": {
         "description": "无普通更新时仅返回免费领取分区",
@@ -126,7 +231,7 @@
         "description": "启用创意工坊订阅监控",
         "type": "bool",
         "default": false,
-        "hint": "开启后会轮询 workshop_item_ids 并在有更新时推送"
+        "hint": "创意工坊总开关：会话卡片中的 workshop_item_ids 也只有在开启后才会查询和推送"
       },
       "workshop_item_ids": {
         "description": "创意工坊订阅ID列表",
@@ -183,6 +288,17 @@
         "items": {
           "type": "string"
         }
+      },
+      "manual_query_free_games_history_command": {
+        "description": "近7天免费游戏记录查询指令（可配置多个）",
+        "type": "list",
+        "default": [
+          "免费游戏近7天"
+        ],
+        "hint": "群内发送任一指令可查询本地记录的近7天免费游戏，不会额外请求网络",
+        "items": {
+          "type": "string"
+        }
       }
     }
   },
@@ -207,7 +323,7 @@
   "network_proxy": {
     "description": "网络与代理",
     "type": "object",
-    "hint": "用于 Steam API / 社区链接访问的代理设置",
+    "hint": "用于 Steam Web API、商店和图片请求的代理设置",
     "items": {
       "proxy_mode": {
         "description": "代理模式",
@@ -216,15 +332,28 @@
         "options": [
           "off",
           "system",
-          "custom"
+          "custom",
+          "reverse"
         ],
-        "hint": "off=禁用代理，system=使用系统环境变量，custom=使用下方代理地址"
+        "hint": "off=直连；system=使用系统环境变量正向代理；custom=使用下方地址正向代理；reverse=使用插件内置反向代理（API/商店与 SteamGridDB 地址可在下方分别配置）"
       },
       "proxy_url": {
         "description": "自定义代理地址",
         "type": "string",
         "default": "",
-        "hint": "示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:7890（仅 proxy_mode=custom 生效）"
+        "hint": "示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:7890（仅 proxy_mode=custom 生效；反向代理地址见下方两项）"
+      },
+      "reverse_proxy_api_base": {
+        "description": "反向代理 API 基础地址",
+        "type": "string",
+        "default": "https://community.steam-api.com",
+        "hint": "proxy_mode=reverse 时，api.steampowered.com 与 store.steampowered.com 请求会被重写至此地址；留空则不重写"
+      },
+      "reverse_proxy_steamgriddb_base": {
+        "description": "反向代理 SteamGridDB 基础地址",
+        "type": "string",
+        "default": "",
+        "hint": "proxy_mode=reverse 时，steamgriddb.com 及 cdn2.steamgriddb.com 请求会被重写至此地址"
       }
     }
   },
@@ -253,17 +382,29 @@
       "llm_timeout_sec": {
         "description": "LLM 请求超时(秒)",
         "type": "int",
-        "default": 20,
-        "hint": "建议范围 5-120，超时后回退到插件模式"
+        "default": 30,
+        "hint": "范围 5-30，超时后回退到插件模式"
+      },
+      "llm_input_max_chars": {
+        "description": "输入给 LLM 大模型的最大字数",
+        "type": "int",
+        "default": 8000,
+        "hint": "范围 1000-20000，超出部分会截断以控制模型输入量"
+      },
+      "llm_round_timeout_sec": {
+        "description": "单轮 LLM 总处理预算(秒)",
+        "type": "int",
+        "default": 90,
+        "hint": "范围 30-300；预算耗尽后本轮剩余公告保留原文并标注，不再请求模型"
       },
       "llm_prompt": {
         "description": "LLM 提示词",
         "type": "text",
-        "default": "你是Steam游戏更新日志整理助手。请根据输入内容使用 {lang} 语言输出整理结果，如果语言已经是 {lang} 则仅编排格式后输出：\n- 保留结构与条目\n- 使用 [分类] 作为小节标题\n- 去除无意义符号与重复\n- 不要输出游戏名称仅更新内容\n- 不要输出Markdown代码块，不要带句号\n- 不要输出游戏信息和更新时间以及发布链接\n- 输出长度不超过 {max_chars} 字\n- 保持静默思考，不要把你的转化内容发送出来，避免被当作聊天回复处理\n\n【输入】\n{content}",
+        "default": "你是 Steam 游戏公告整理助手。请逐条整理输入公告，使用 {lang} 语言输出正文；若内容已经是 {lang}，则仅优化编排。\n- 保留每条公告的事实、结构与条目，不得合并公告\n- 去除无意义符号与重复，但不要丢失实质信息\n- 正文不输出游戏名称、发布时间或发布链接\n- 每条正文长度尽量控制在 {max_chars} 字以内\n- 不要输出与任务无关的解释",
         "hint": "支持变量：{app_name} {appid} {lang} {max_chars} {content}"
       },
       "content_max_chars": {
-        "description": "正文最大字符数(单游戏)",
+        "description": "单条公告正文最大字数",
         "type": "int",
         "default": 800
       }
@@ -280,9 +421,10 @@
         "default": 1
       },
       "image_max_height": {
-        "description": "图片最大高度(px)",
+        "description": "非公告图片最大高度(px)",
         "type": "int",
-        "default": 320
+        "default": 320,
+        "hint": "用于游戏头图、免费活动和创意工坊图片；普通游戏公告原图按比例和整卡像素预算处理"
       },
       "enable_app_headers": {
         "description": "启用封面图渲染",
@@ -330,7 +472,7 @@
         "description": "输出调试日志",
         "type": "bool",
         "default": false,
-        "hint": "仅输出到 AstrBot 控制台，不生成额外日志文件"
+        "hint": "该模式仅输出到 AstrBot 控制台，不生成额外日志文件"
       }
     }
   }

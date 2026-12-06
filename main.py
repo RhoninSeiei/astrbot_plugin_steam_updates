@@ -1,4 +1,5 @@
 import asyncio
+from copy import deepcopy
 try:
     import fcntl
 except ImportError:  # pragma: no cover - Windows fallback
@@ -12,9 +13,9 @@ import re
 import time
 import uuid
 from email.utils import parsedate_to_datetime
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urlunparse
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -37,6 +38,10 @@ from astrbot.core.platform.sources.aiocqhttp.aiocqhttp_message_event import (
     AiocqhttpMessageEvent,
 )
 
+from astrbot.core.star.filter.command import GreedyStr
+from .subscriptions import SubscriptionMixin
+from .subscription_polling import SubscriptionPollingMixin
+
 PLUGIN_ID = "astrbot_plugin_steam_updates"
 STEAM_NEWS_API = "https://api.steampowered.com/ISteamNews/GetNewsForApp/v2/"
 STEAM_NEWS_FEED_API = "https://store.steampowered.com/feeds/news/app/{appid}/"
@@ -48,12 +53,15 @@ STEAM_IMAGE_DOMAINS = {
     "steamstatic.com",
     "steamusercontent.com",
     "akamaihd.net",
+    "steamgriddb.com",
 }
 MAX_NEWS_IMAGE_BYTES = 4_000_000
 MAX_NEWS_IMAGE_PIXELS = 3_500_000
 MAX_NEWS_IMAGE_CACHE_FILES = 400
 MAX_CARD_RENDER_PIXELS = 20_000_000
 NEWS_IMAGE_TOP_MARGIN = 16
+CARD_WIDTH = 900
+CARD_HORIZONTAL_PADDING = 52
 
 
 @dataclass
@@ -66,6 +74,7 @@ class NewsItem:
     appid: str = ""
     image_url: str = ""
     image_candidates: tuple[str, ...] = ()
+    llm_notice: str = ""
 
 
 @dataclass
@@ -73,6 +82,8 @@ class AppSection:
     appid: str
     title: str
     updates: list[NewsItem]
+    llm_fallback: bool = False
+    query_error: str = ""
 
 
 @dataclass
@@ -98,9 +109,10 @@ class NotifyTarget:
 class PushResult:
     succeeded: list[NotifyTarget]
     failed: list[NotifyTarget]
+    uncertain: list[NotifyTarget] = field(default_factory=list)
 
 
-class SteamUpdatePush(Star):
+class SteamUpdatePush(SubscriptionPollingMixin, SubscriptionMixin, Star):
     _CFG_GROUP_KEYS = (
         "basic_settings",
         "game_updates",
@@ -124,16 +136,26 @@ class SteamUpdatePush(Star):
         self._app_header_dir.mkdir(parents=True, exist_ok=True)
         self._news_image_dir = self._data_dir / "news_images"
         self._news_image_dir.mkdir(parents=True, exist_ok=True)
+        self._free_games_history_path = self._data_dir / "free_games_history.json"
+        self._manual_appid_name_map_path = self._data_dir / "manual_appid_name_map.json"
 
         self._client: httpx.AsyncClient | None = None
         self._client_signature: str = ""
+        self._news_query_semaphore: asyncio.Semaphore | None = None
+        self._news_query_semaphore_limit: int | None = None
         self._poll_task: asyncio.Task | None = None
         self._stop_event = asyncio.Event()
         self._last_platform_id: str | None = None
         self._last_bot: Any | None = None
         self._appid_name_map: dict[str, Any] | None = None
-        self._name_cache: dict[str, str] | None = None
+        self._auto_appid_name_map: dict[str, Any] | None = None
+        self._name_cache: dict[str, Any] | None = None
         self._name_cache_path = self._data_dir / "app_name_cache.json"
+        self._llm_cache_path = self._data_dir / "llm_result_cache.json"
+        self._llm_cache: dict[str, dict[str, Any]] | None = None
+        self._llm_inflight: dict[str, asyncio.Task[str | None]] = {}
+        self._app_name_inflight: dict[str, asyncio.Task[str]] = {}
+        self._name_cache_lock: asyncio.Lock | None = None
         self._trace_seq = 0
         self._image_fail_until: dict[str, float] = {}
         self._header_fail_until: dict[str, float] = {}
@@ -143,12 +165,24 @@ class SteamUpdatePush(Star):
         self._poll_lock_owner = False
         self._poll_instance_path = self._data_dir / ".poll.instance"
         self._poll_instance_token = ""
+        self._webui_poll_state: dict[str, Any] = {
+            "status": "waiting",
+            "last_started": None,
+            "last_finished": None,
+            "last_error": "",
+            "next_run": None,
+        }
+        if context is not None:
+            from .webui import SteamUpdatesWebUI
+
+            self._webui = SteamUpdatesWebUI(self)
+            self._webui.register()
 
     # --- lifecycle ---
     async def initialize(self):
         await self._ensure_http_client()
         self._cancel_legacy_poll_tasks()
-        self._release_orphan_poll_lock_fds()
+        self._record_paused_subscriptions()
         self._claim_poll_instance()
         self._poll_task = asyncio.create_task(self._poll_loop())
 
@@ -156,6 +190,9 @@ class SteamUpdatePush(Star):
         self._stop_event.set()
         if self._poll_task:
             self._poll_task.cancel()
+        for task in self._llm_inflight.values():
+            task.cancel()
+        self._llm_inflight.clear()
         self._release_poll_lock()
         self._release_poll_instance_claim()
         if self._client:
@@ -200,74 +237,6 @@ class SteamUpdatePush(Star):
             os.close(fd)
         except Exception as exc:
             self._log_warn("poll", "poll lock close failed", error=exc)
-
-    def _release_orphan_poll_lock_fds(self) -> int:
-        fd_dir = Path("/proc/self/fd")
-        if not fd_dir.exists():
-            return 0
-        try:
-            target = self._poll_lock_path.resolve(strict=False)
-        except Exception:
-            target = Path(os.path.abspath(str(self._poll_lock_path)))
-
-        current_fd = getattr(self, "_poll_lock_fd", None)
-        closed = 0
-        try:
-            fd_entries = list(fd_dir.iterdir())
-        except Exception as exc:
-            self._log_warn("poll", "poll lock fd scan failed", error=exc)
-            return 0
-
-        for entry in fd_entries:
-            try:
-                fd = int(entry.name)
-            except ValueError:
-                continue
-            if current_fd is not None and fd == current_fd:
-                continue
-            try:
-                link_target = Path(os.readlink(entry))
-            except OSError:
-                continue
-            try:
-                resolved = link_target.resolve(strict=False)
-            except Exception:
-                resolved = Path(os.path.abspath(str(link_target)))
-            if resolved != target:
-                continue
-            try:
-                os.close(fd)
-                closed += 1
-            except OSError:
-                continue
-            except Exception as exc:
-                self._log_warn("poll", "orphan poll lock fd close failed", fd=fd, error=exc)
-        if closed:
-            self._log_warn("poll", "closed orphan poll lock fds", count=closed)
-        return closed
-
-    def _stop_legacy_poll_owner(self, owner: Any) -> None:
-        stop_event = getattr(owner, "_stop_event", None)
-        current_stop_event = getattr(self, "_stop_event", None)
-        if stop_event is not current_stop_event and hasattr(stop_event, "set"):
-            try:
-                stop_event.set()
-            except Exception as exc:
-                self._log_warn("poll", "legacy poll stop signal failed", error=exc)
-
-        release_lock = getattr(owner, "_release_poll_lock", None)
-        if callable(release_lock):
-            try:
-                release_lock()
-            except Exception as exc:
-                self._log_warn("poll", "legacy poll lock release failed", error=exc)
-
-        release_claim = getattr(owner, "_release_poll_instance_claim", None)
-        if callable(release_claim):
-            try:
-                release_claim()
-            except Exception as exc:
-                self._log_warn("poll", "legacy poll instance release failed", error=exc)
 
     def _get_poll_instance_path(self) -> Path:
         path = getattr(self, "_poll_instance_path", None)
@@ -333,13 +302,10 @@ class SteamUpdatePush(Star):
             owner = frame.f_locals.get("self") if frame and getattr(frame, "f_locals", None) else None
             if owner is None:
                 continue
-            if owner is self:
-                continue
             owner_dir = getattr(owner, "_data_dir", None)
             if owner_dir != self._data_dir:
                 continue
             try:
-                self._stop_legacy_poll_owner(owner)
                 task.cancel()
                 cancelled += 1
             except Exception as exc:
@@ -508,35 +474,11 @@ class SteamUpdatePush(Star):
             )
         return targets
 
-    def _manual_query_allowed(
-        self,
-        event_umo: str,
-        group_id: str,
-    ) -> bool:
-        legacy_values = self._cfg_list_values("notify_group_ids")
-        if group_id and group_id in {
-            value
-            for value in legacy_values
-            if value and ":" not in value
-        }:
-            return True
+    def _manual_query_allowed(self, event_umo: str) -> bool:
         try:
-            normalized_event = str(MessageSession.from_str(event_umo))
-        except Exception:
+            return self._subscription_target(event_umo).umo in self._resolve_subscriptions()
+        except ValueError:
             return False
-
-        configured_full = self._cfg_list_values("notify_umos")
-        configured_full.extend(
-            value for value in legacy_values if ":" in value
-        )
-        for index, value in enumerate(configured_full, start=1):
-            target = self._parse_notify_target(
-                value,
-                target_index=index,
-            )
-            if target is not None and target.umo == normalized_event:
-                return True
-        return False
 
     def _debug(self, msg: str):
         if self._cfg("debug_log", False):
@@ -544,12 +486,40 @@ class SteamUpdatePush(Star):
 
     def _proxy_mode(self) -> str:
         mode = str(self._cfg("proxy_mode", "system")).strip().lower()
-        if mode not in {"off", "system", "custom"}:
+        if mode not in {"off", "system", "custom", "reverse"}:
             return "system"
         return mode
 
     def _proxy_url(self) -> str:
         return str(self._cfg("proxy_url", "")).strip()
+
+    def _reverse_proxy_bases(self) -> dict[str, str]:
+        api_base = str(self._cfg("reverse_proxy_api_base", "")).strip()
+        grid_base = str(self._cfg("reverse_proxy_steamgriddb_base", "")).strip()
+        bases: dict[str, str] = {}
+        if api_base:
+            bases["api.steampowered.com"] = api_base
+            bases["store.steampowered.com"] = api_base
+        if grid_base:
+            bases["www.steamgriddb.com"] = grid_base
+            bases["steamgriddb.com"] = grid_base
+            bases["cdn2.steamgriddb.com"] = grid_base
+        return bases
+
+    def _route_reverse_proxy_url(self, url: str) -> str:
+        if self._proxy_mode() != "reverse":
+            return url
+        try:
+            parsed = urlparse(str(url or ""))
+        except ValueError:
+            return url
+        if parsed.scheme.lower() not in {"http", "https"}:
+            return url
+        proxy_base = self._reverse_proxy_bases().get((parsed.hostname or "").lower())
+        if not proxy_base:
+            return url
+        proxy = urlparse(proxy_base)
+        return urlunparse(parsed._replace(scheme=proxy.scheme, netloc=proxy.netloc))
 
     @staticmethod
     def _mask_proxy_url(url: str) -> str:
@@ -560,16 +530,21 @@ class SteamUpdatePush(Star):
 
     def _build_http_client(self) -> httpx.AsyncClient:
         timeout = httpx.Timeout(10.0)
+        query_concurrency = self._game_query_concurrency()
+        limits = httpx.Limits(
+            max_connections=max(16, query_concurrency * 2),
+            max_keepalive_connections=max(8, query_concurrency),
+        )
         mode = self._proxy_mode()
 
-        if mode == "off":
+        if mode in {"off", "reverse"}:
             self._log_debug("network", "client init", proxy_mode=mode, trust_env=False)
-            return httpx.AsyncClient(timeout=timeout, trust_env=False)
+            return httpx.AsyncClient(timeout=timeout, limits=limits, trust_env=False)
 
         if mode == "system":
             # Use OS/container proxy env such as HTTP_PROXY / HTTPS_PROXY.
             self._log_debug("network", "client init", proxy_mode=mode, trust_env=True)
-            return httpx.AsyncClient(timeout=timeout, trust_env=True)
+            return httpx.AsyncClient(timeout=timeout, limits=limits, trust_env=True)
 
         proxy_url = self._proxy_url()
         if not proxy_url:
@@ -582,7 +557,12 @@ class SteamUpdatePush(Star):
         masked = self._mask_proxy_url(proxy_url)
         try:
             self._log_debug("network", "client init", proxy_mode=mode, proxy=masked)
-            return httpx.AsyncClient(timeout=timeout, proxy=proxy_url, trust_env=False)
+            return httpx.AsyncClient(
+                timeout=timeout,
+                limits=limits,
+                proxy=proxy_url,
+                trust_env=False,
+            )
         except Exception as exc:
             self._log_warn(
                 "network",
@@ -590,7 +570,7 @@ class SteamUpdatePush(Star):
                 proxy=masked,
                 error=exc,
             )
-            return httpx.AsyncClient(timeout=timeout, trust_env=False)
+            return httpx.AsyncClient(timeout=timeout, limits=limits, trust_env=False)
 
     def _http_client_signature(self) -> str:
         return f"{self._proxy_mode()}|{self._proxy_url()}"
@@ -618,13 +598,53 @@ class SteamUpdatePush(Star):
     def _is_retryable_network_error(exc: Exception) -> bool:
         return isinstance(exc, httpx.RequestError | httpx.TimeoutException)
 
+    @staticmethod
+    def _is_retryable_reverse_proxy_status(status_code: int) -> bool:
+        return status_code in {429, 502, 503, 504}
+
     async def _request_with_network_fallback(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         await self._ensure_http_client()
         if self._client is None:
             raise RuntimeError("http client not ready")
+        request_url = self._route_reverse_proxy_url(url)
+
+        if (
+            self._proxy_mode() == "reverse"
+            and request_url != url
+            and method.upper() == "GET"
+        ):
+            for attempt in range(2):
+                try:
+                    response = await self._client.request(method, request_url, **kwargs)
+                except Exception as exc:
+                    if attempt > 0 or not self._is_retryable_network_error(exc):
+                        raise
+                    self._log_warn(
+                        "network",
+                        "reverse proxy request failed; retrying once",
+                        method=method.upper(),
+                        error=self._exc_text(exc),
+                    )
+                else:
+                    if (
+                        attempt > 0
+                        or not self._is_retryable_reverse_proxy_status(
+                            response.status_code
+                        )
+                    ):
+                        return response
+                    self._log_warn(
+                        "network",
+                        "reverse proxy returned a transient status; retrying once",
+                        method=method.upper(),
+                        status=response.status_code,
+                    )
+                    await response.aclose()
+
+                await asyncio.sleep(0.5)
 
         try:
-            return await self._client.request(method, url, **kwargs)
+            return await self._client.request(method, request_url, **kwargs)
         except Exception as exc:
             if not isinstance(exc, Exception) or not self._is_retryable_network_error(exc):
                 raise
@@ -635,7 +655,7 @@ class SteamUpdatePush(Star):
             if mode == "custom":
                 # Custom proxy may be unavailable; retry direct once.
                 fallback_kind = "direct"
-            else:
+            elif mode in {"off", "system"}:
                 # If user filled proxy_url but mode is not custom, retry once with proxy URL.
                 proxy_url = self._proxy_url()
                 if proxy_url:
@@ -653,8 +673,16 @@ class SteamUpdatePush(Star):
                 fallback=fallback_kind,
                 error=self._exc_text(exc),
             )
-            async with httpx.AsyncClient(timeout=httpx.Timeout(10.0), **fallback_kwargs) as client:
-                return await client.request(method, url, **kwargs)
+            fallback_limits = httpx.Limits(
+                max_connections=max(16, self._game_query_concurrency() * 2),
+                max_keepalive_connections=max(8, self._game_query_concurrency()),
+            )
+            async with httpx.AsyncClient(
+                timeout=httpx.Timeout(10.0),
+                limits=fallback_limits,
+                **fallback_kwargs,
+            ) as client:
+                return await client.request(method, request_url, **kwargs)
 
     def _next_trace_id(self, prefix: str) -> str:
         self._trace_seq = (self._trace_seq + 1) % 1_000_000
@@ -716,6 +744,26 @@ class SteamUpdatePush(Star):
             timeout = 10
         return max(3, min(timeout, 60))
 
+    def _game_query_concurrency(self) -> int:
+        try:
+            value = int(self._cfg("game_query_concurrency", 4))
+        except Exception:
+            value = 4
+        return max(1, min(value, 8))
+
+    def _get_news_query_semaphore(self) -> asyncio.Semaphore:
+        limit = self._game_query_concurrency()
+        semaphore = getattr(self, "_news_query_semaphore", None)
+        semaphore_limit = getattr(self, "_news_query_semaphore_limit", None)
+        if (
+            semaphore is None
+            or semaphore_limit != limit
+        ):
+            semaphore = asyncio.Semaphore(limit)
+            self._news_query_semaphore = semaphore
+            self._news_query_semaphore_limit = limit
+        return semaphore
+
     def _workshop_enabled(self) -> bool:
         return bool(self._cfg("workshop_enable", False))
 
@@ -748,10 +796,17 @@ class SteamUpdatePush(Star):
 
     def _llm_timeout_sec(self) -> int:
         try:
-            value = int(self._cfg("llm_timeout_sec", 20))
+            value = int(self._cfg("llm_timeout_sec", 30))
         except Exception:
-            value = 20
-        return max(5, min(value, 180))
+            value = 30
+        return max(5, min(value, 30))
+
+    def _llm_round_timeout_sec(self) -> int:
+        try:
+            value = int(self._cfg("llm_round_timeout_sec", 90))
+        except (TypeError, ValueError):
+            value = 90
+        return max(30, min(value, 300))
 
     def _workshop_push_on_first_seen(self) -> bool:
         return bool(self._cfg("workshop_push_on_first_seen", False))
@@ -900,13 +955,18 @@ class SteamUpdatePush(Star):
             return {}
 
     def _save_state(self, state: dict[str, str]) -> None:
+        temporary = self._state_path.with_name(self._state_path.name + "." + uuid.uuid4().hex + ".tmp")
         try:
-            self._state_path.write_text(
-                json.dumps(state, ensure_ascii=False, indent=2),
-                encoding="utf-8",
-            )
+            with temporary.open("w", encoding="utf-8") as stream:
+                json.dump(state, stream, ensure_ascii=False, indent=2)
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, self._state_path)
         except Exception as exc:
-            self._debug(f"save state failed: {exc}")
+            self._log_warn("state", "state persistence failed", error_type=type(exc).__name__)
+            raise
+        finally:
+            temporary.unlink(missing_ok=True)
 
     # --- polling ---
     async def _poll_loop(self):
@@ -917,6 +977,7 @@ class SteamUpdatePush(Star):
                 break
             now = datetime.now().astimezone()
             next_run = self._next_poll_time(now)
+            self._webui_poll_state["next_run"] = next_run.isoformat()
             wait_sec = max(0, (next_run - now).total_seconds())
             self._log_debug("poll", "next schedule", now=now.isoformat(), next=next_run.isoformat(), wait_sec=int(wait_sec))
             try:
@@ -933,272 +994,24 @@ class SteamUpdatePush(Star):
                 self._log_debug("poll", "skip: lock held by another instance")
                 continue
             try:
+                self._webui_poll_state.update(
+                    status="running",
+                    last_started=datetime.now().astimezone().isoformat(),
+                    last_error="",
+                )
                 await self._poll_once()
+                self._webui_poll_state.update(
+                    status="success",
+                    last_finished=datetime.now().astimezone().isoformat(),
+                )
             except Exception:
+                self._webui_poll_state.update(
+                    status="failed",
+                    last_finished=datetime.now().astimezone().isoformat(),
+                    last_error="最近一次轮询发生错误，请查看插件日志。",
+                )
                 logger.exception("[steam_updates][poll] loop execution failed")
-            finally:
-                self._release_poll_lock()
 
-    async def _poll_once(self):
-        trace = self._next_trace_id("poll")
-        self._log_debug("poll", "start", trace=trace)
-        if not self._is_current_poll_instance():
-            self._log_warn(
-                "poll",
-                "skip: stale poll instance",
-                trace=trace,
-            )
-            return
-        if not bool(self._cfg("enable_push", True)):
-            self._log_debug(
-                "poll",
-                "skip: plugin disabled",
-                trace=trace,
-            )
-            return
-        targets = self._resolve_notify_targets()
-        if not targets:
-            self._log_debug(
-                "poll",
-                "skip: no valid notification targets",
-                trace=trace,
-            )
-            return
-        await self._ensure_http_client()
-        appids = self._normalize_appids(self._cfg("steam_appids", []))
-        free_games_enabled = self._free_games_enabled()
-        workshop_ids = self._normalize_workshop_item_ids(self._cfg("workshop_item_ids", []))
-        workshop_enabled = self._workshop_enabled() and bool(workshop_ids)
-        if not appids and not workshop_enabled and not free_games_enabled:
-            self._log_debug("poll", "skip: steam_appids/workshop/free_games all empty", trace=trace)
-            return
-
-        state = self._load_state()
-        max_days = self._get_max_days()
-        # Ensure enough items to cover all updates of today (Steam API has an upper bound).
-        fetch_count = max(max_days, 50)
-        self._log_debug(
-            "poll",
-            "resolved config",
-            trace=trace,
-            app_count=len(appids),
-            workshop_count=len(workshop_ids) if workshop_enabled else 0,
-            target_count=len(targets),
-            max_days=max_days,
-            fetch_count=fetch_count,
-        )
-        updates_by_app: dict[str, list[NewsItem]] = {}
-        app_state_updates: dict[str, str] = {}
-        for appid in appids:
-            items = await self._fetch_news(appid, fetch_count)
-            if not items:
-                self._log_debug("poll", "appid has no updates", trace=trace, appid=appid)
-                continue
-
-            filtered_items = self._filter_recent_days(items, max_days)
-            if not filtered_items:
-                self._log_debug("poll", "appid has no recent updates", trace=trace, appid=appid)
-                continue
-
-            latest_gid = filtered_items[0].gid
-            seen_key = self._news_seen_state_key(appid)
-            seen_gids = self._decode_news_seen_state(state.get(seen_key, ""))
-            legacy_gid = str(state.get(appid, "")).strip()
-
-            if seen_gids:
-                seen_set = set(seen_gids)
-                unseen_items = [item for item in filtered_items if item.gid not in seen_set]
-            elif legacy_gid:
-                boundary_idx = next((idx for idx, item in enumerate(filtered_items) if item.gid == legacy_gid), -1)
-                if boundary_idx >= 0:
-                    unseen_items = filtered_items[:boundary_idx]
-                else:
-                    unseen_items = [item for item in filtered_items if item.gid != legacy_gid]
-            else:
-                unseen_items = filtered_items
-
-            app_state_updates[appid] = latest_gid
-            app_state_updates[seen_key] = self._encode_news_seen_state(filtered_items)
-
-            if not unseen_items:
-                self._log_debug(
-                    "poll",
-                    "appid unchanged",
-                    trace=trace,
-                    appid=appid,
-                    gid=latest_gid,
-                )
-                continue
-
-            updates_by_app[appid] = unseen_items
-
-        workshop_updates: list[NewsItem] = []
-        workshop_state_updates: dict[str, str] = {}
-        if workshop_enabled:
-            workshop_updates, workshop_state_updates = await self._collect_workshop_updates_for_poll(state)
-            self._log_debug(
-                "poll",
-                "workshop collected",
-                trace=trace,
-                update_count=len(workshop_updates),
-                state_update_count=len(workshop_state_updates),
-            )
-
-        free_game_items_result = await self._fetch_free_game_items() if free_games_enabled else []
-        free_game_items = list(free_game_items_result or [])
-        free_game_state_updates: dict[str, str] = {}
-        new_free_game_items: list[NewsItem] = []
-        selected_free_game_items = self.PollFreeGameSelection(
-            attached_items=[],
-            standalone_items=[],
-        )
-        if free_games_enabled and free_game_items_result is not None:
-            free_state_key = self._free_games_state_key()
-            previous_free_gids = self._decode_news_seen_state(state.get(free_state_key, ""))
-            new_free_game_items, free_snapshot = self._split_new_free_game_items(
-                free_game_items,
-                previous_free_gids,
-            )
-            selected_free_game_items = self._select_poll_free_game_items(
-                has_game_updates=bool(updates_by_app),
-                active_items=free_game_items,
-                new_items=new_free_game_items,
-            )
-            free_game_state_updates[free_state_key] = json.dumps(free_snapshot, ensure_ascii=False)
-            self._log_debug(
-                "free_games",
-                "poll collected",
-                trace=trace,
-                active_count=len(free_game_items),
-                new_count=len(new_free_game_items),
-                attached_count=len(selected_free_game_items.attached_items),
-                standalone_count=len(selected_free_game_items.standalone_items),
-            )
-        elif free_games_enabled:
-            self._log_debug(
-                "free_games",
-                "poll skipped snapshot update due fetch failure",
-                trace=trace,
-            )
-
-        if not updates_by_app and not workshop_updates and not selected_free_game_items.standalone_items:
-            self._log_debug("poll", "no app/workshop/standalone_free_game has updates", trace=trace)
-            if workshop_state_updates:
-                state.update(workshop_state_updates)
-            if free_game_state_updates:
-                state.update(free_game_state_updates)
-            if not self._is_current_poll_instance():
-                self._log_warn("poll", "skip state update: stale poll instance", trace=trace)
-                return
-            self._save_state(state)
-            return
-        self._log_debug(
-            "poll",
-            "updates collected",
-            trace=trace,
-            app_count=len(updates_by_app),
-            workshop_update_count=len(workshop_updates),
-            free_game_new_count=len(new_free_game_items),
-            free_game_attached_count=len(selected_free_game_items.attached_items),
-            free_game_standalone_count=len(selected_free_game_items.standalone_items),
-            targets=len(targets),
-        )
-        if not self._is_current_poll_instance():
-            self._log_warn("poll", "abort push: stale poll instance", trace=trace)
-            return
-
-        payload_batches: list[tuple[str, list[AppSection]]] = []
-        if updates_by_app:
-            updated_appids = [aid for aid in appids if aid in updates_by_app]
-            game_sections = await self._build_sections(updated_appids, updates_by_app) if updated_appids else []
-            merged_game_sections = self._merge_game_sections_with_free_games(
-                game_sections,
-                selected_free_game_items.attached_items,
-                free_only_when_no_news=True,
-            )
-            if merged_game_sections:
-                payload_batches.append(("game", merged_game_sections))
-        elif selected_free_game_items.standalone_items:
-            free_only_sections = self._merge_game_sections_with_free_games(
-                [],
-                selected_free_game_items.standalone_items,
-                free_only_when_no_news=True,
-            )
-            if free_only_sections:
-                payload_batches.append(("game", free_only_sections))
-        if workshop_updates:
-            workshop_sections = await self._build_workshop_sections(workshop_updates)
-            payload_batches.append(("workshop", workshop_sections))
-
-        query_text = datetime.now().strftime("%Y/%m/%d %H:%M")
-        mode = str(self._cfg("message_mode", "card")).lower()
-        push_results: list[PushResult] = []
-        for card_kind, sections in payload_batches:
-            latest_ts = max(
-                (
-                    item.date
-                    for sec in sections
-                    for item in sec.updates
-                    if item.date
-                ),
-                default=int(datetime.now().timestamp()),
-            )
-            publish_text = datetime.fromtimestamp(
-                latest_ts
-            ).strftime("%Y/%m/%d %H:%M")
-            result = await self._deliver_poll_payload(
-                targets,
-                sections,
-                publish_text,
-                query_text,
-                card_kind,
-                mode,
-            )
-            push_results.append(result)
-            if result.failed:
-                self._log_warn(
-                    "poll",
-                    "payload has failed targets",
-                    trace=trace,
-                    card_kind=card_kind,
-                    failed_count=len(result.failed),
-                    succeeded_count=len(result.succeeded),
-                )
-        self._log_debug(
-            "poll",
-            "push finished",
-            trace=trace,
-            app_count=len(updates_by_app),
-            workshop_update_count=len(workshop_updates),
-            free_game_attached_count=len(selected_free_game_items.attached_items),
-            free_game_standalone_count=len(selected_free_game_items.standalone_items),
-            payload_count=len(payload_batches),
-            targets=len(targets),
-        )
-
-        if not any(result.succeeded for result in push_results):
-            self._log_warn(
-                "poll",
-                "all notification sends failed; state preserved",
-                trace=trace,
-                payload_count=len(payload_batches),
-                target_count=len(targets),
-            )
-            return
-
-        # update state only after push
-        if app_state_updates:
-            state.update(app_state_updates)
-        if workshop_state_updates:
-            state.update(workshop_state_updates)
-        if free_game_state_updates:
-            state.update(free_game_state_updates)
-
-        if not self._is_current_poll_instance():
-            self._log_warn("poll", "skip final state update: stale poll instance", trace=trace)
-            return
-        self._save_state(state)
-        self._log_debug("poll", "state updated", trace=trace, state_size=len(state))
 
     async def _deliver_poll_payload(
         self,
@@ -1208,13 +1021,15 @@ class SteamUpdatePush(Star):
         query_text: str,
         card_kind: str,
         mode: str,
+        target_guard=None,
     ) -> PushResult:
+        guard_kwargs = {"target_guard": target_guard} if target_guard else {}
         if mode == "text":
             text = self._build_text_message(
                 sections,
                 publish_text,
             )
-            return await self._push_text(targets, text)
+            return await self._push_text(targets, text, **guard_kwargs)
 
         image_bytes = await self._render_card(
             sections,
@@ -1227,11 +1042,12 @@ class SteamUpdatePush(Star):
                 sections,
                 publish_text,
             )
-            return await self._push_text(targets, text)
+            return await self._push_text(targets, text, **guard_kwargs)
 
         image_result = await self._push_image(
             targets,
             image_bytes,
+            **guard_kwargs,
         )
         if not image_result.failed:
             return image_result
@@ -1249,10 +1065,13 @@ class SteamUpdatePush(Star):
         text_result = await self._push_text(
             image_result.failed,
             text,
+            **guard_kwargs,
         )
         succeeded_targets = set(image_result.succeeded)
         succeeded_targets.update(text_result.succeeded)
         failed_targets = set(text_result.failed)
+        uncertain_targets = set(image_result.uncertain)
+        uncertain_targets.update(text_result.uncertain)
         return PushResult(
             succeeded=[
                 target for target in targets
@@ -1262,9 +1081,21 @@ class SteamUpdatePush(Star):
                 target for target in targets
                 if target in failed_targets
             ],
+            uncertain=[
+                target for target in targets
+                if target in uncertain_targets
+            ],
         )
 
     async def _manual_query(self, umo: str | None = None, query_kind: str = "all"):
+        profile = None
+        if umo is not None:
+            try:
+                profile = self._resolve_subscriptions().get(self._subscription_target(umo).umo)
+            except ValueError:
+                return None, "会话订阅配置无效"
+            if profile is None:
+                return None, "当前会话尚未订阅"
         await self._ensure_http_client()
         trace = self._next_trace_id("manual")
         kind = str(query_kind or "all").strip().lower()
@@ -1272,10 +1103,10 @@ class SteamUpdatePush(Star):
             kind = "all"
         want_game = kind in {"all", "game"}
         want_workshop = kind in {"all", "workshop"}
-        want_free_games = want_game and self._free_games_enabled()
+        want_free_games = want_game and (profile.free_games if profile else self._free_games_enabled())
 
-        appids = self._normalize_appids(self._cfg("steam_appids", []))
-        workshop_ids = self._normalize_workshop_item_ids(self._cfg("workshop_item_ids", []))
+        appids = list(profile.games) if profile else self._normalize_appids(self._cfg("steam_appids", []))
+        workshop_ids = list(profile.workshop) if profile else self._normalize_workshop_item_ids(self._cfg("workshop_item_ids", []))
         workshop_enabled = want_workshop and self._workshop_enabled() and bool(workshop_ids)
         game_source_available = bool(appids) or want_free_games
 
@@ -1308,20 +1139,34 @@ class SteamUpdatePush(Star):
         )
 
         updates_by_app: dict[str, list[NewsItem]] = {}
+        failed_appids: set[str] = set()
         if want_game:
+            fetched_updates, failed_appids = await self._fetch_news_for_appids(
+                appids,
+                fetch_count,
+                only_today=True,
+                trace=trace,
+            )
             for appid in appids:
-                items = await self._fetch_news(appid, fetch_count, only_today=True)
+                items = fetched_updates.get(appid, [])
                 if not items:
                     self._log_debug("manual", "today has no updates", trace=trace, appid=appid)
                     continue
                 updates_by_app[appid] = items
 
-        workshop_all = await self._fetch_workshop_news_items() if workshop_enabled else []
+        workshop_all = await self._fetch_workshop_news_items(workshop_ids) if workshop_enabled else []
         workshop_updates = self._filter_today_items(workshop_all) if workshop_all else []
         free_game_items_result = await self._fetch_free_game_items() if want_free_games else []
         free_game_items = list(free_game_items_result or [])
 
-        if want_game and free_game_items and not updates_by_app and not workshop_updates and self._free_games_manual_only_when_no_news():
+        if (
+            want_game
+            and free_game_items
+            and not updates_by_app
+            and not workshop_updates
+            and not failed_appids
+            and self._free_games_manual_only_when_no_news()
+        ):
             self._log_debug(
                 "manual",
                 "free games only path used",
@@ -1336,7 +1181,7 @@ class SteamUpdatePush(Star):
             )
             payload_batches = [("game", game_sections)] if game_sections else []
             query_text = datetime.now().strftime("%Y/%m/%d %H:%M")
-            mode = str(self._cfg("message_mode", "card")).lower()
+            mode = profile.mode if profile else str(self._cfg("message_mode", "card")).lower()
             results: list[bytes | str] = []
             for card_kind, sections in payload_batches:
                 latest_ts = max(
@@ -1364,12 +1209,21 @@ class SteamUpdatePush(Star):
             else:
                 notice = "\u6ca1\u6709\u627e\u5230\u5f53\u5929\u7684\u66f4\u65b0\u4fe1\u606f\uff0c\u4ee5\u4e0b\u662f\u6700\u8fd1\u4e00\u6b21\u7684\u66f4\u65b0\u5185\u5bb9"
             if want_game:
+                fetched_updates, failed_appids = await self._fetch_news_for_appids(
+                    appids,
+                    fetch_count,
+                    only_today=False,
+                    trace=trace,
+                )
                 for appid in appids:
-                    items = await self._fetch_news(appid, fetch_count, only_today=False)
+                    items = self._filter_recent_days(
+                        fetched_updates.get(appid, []),
+                        max_days,
+                    )
                     if not items:
                         self._log_debug("manual", "fallback has no updates", trace=trace, appid=appid)
                         continue
-                    updates_by_app[appid] = self._filter_recent_days(items, max_days)
+                    updates_by_app[appid] = items
             if workshop_all:
                 # Workshop fallback keeps latest item of each subscribed ID.
                 workshop_updates = workshop_all
@@ -1383,7 +1237,7 @@ class SteamUpdatePush(Star):
                 max_days=max_days,
             )
 
-        if not updates_by_app and not workshop_updates:
+        if not updates_by_app and not workshop_updates and not failed_appids:
             self._log_warn(
                 "manual",
                 "no updates from all sources",
@@ -1396,9 +1250,21 @@ class SteamUpdatePush(Star):
             notice = ""
 
         payload_batches: list[tuple[str, list[AppSection]]] = []
-        if want_game and (updates_by_app or free_game_items):
+        if want_game and (updates_by_app or free_game_items or failed_appids):
             visible_appids = [appid for appid in appids if appid in updates_by_app]
-            game_sections = await self._build_sections(visible_appids, updates_by_app, umo) if visible_appids else []
+            llm_deadline = time.monotonic() + self._llm_round_timeout_sec()
+            game_sections = (
+                await self._build_sections(
+                    visible_appids,
+                    updates_by_app,
+                    umo,
+                    llm_deadline=llm_deadline,
+                )
+                if visible_appids
+                else []
+            )
+            if failed_appids:
+                game_sections.extend(await self._build_query_error_sections(failed_appids))
             merged_game_sections = self._merge_game_sections_with_free_games(
                 game_sections,
                 free_game_items,
@@ -1412,7 +1278,7 @@ class SteamUpdatePush(Star):
                 payload_batches.append(("workshop", workshop_sections))
 
         query_text = datetime.now().strftime("%Y/%m/%d %H:%M")
-        mode = str(self._cfg("message_mode", "card")).lower()
+        mode = profile.mode if profile else str(self._cfg("message_mode", "card")).lower()
         results: list[bytes | str] = []
         first_batch = True
         for card_kind, sections in payload_batches:
@@ -1485,6 +1351,10 @@ class SteamUpdatePush(Star):
     def _manual_workshop_query_commands(self) -> list[str]:
         raw = self._cfg("manual_query_workshop_command", ["\u521b\u610f\u5de5\u574a\u66f4\u65b0"])
         return self._normalize_manual_commands(raw, ["\u521b\u610f\u5de5\u574a\u66f4\u65b0"])
+
+    def _manual_free_games_history_commands(self) -> list[str]:
+        raw = self._cfg("manual_query_free_games_history_command", ["免费游戏近7天"])
+        return self._normalize_manual_commands(raw, ["免费游戏近7天"])
 
     @staticmethod
     def _normalize_manual_command_text(text: str) -> str:
@@ -1572,12 +1442,71 @@ class SteamUpdatePush(Star):
     def _news_seen_state_key(appid: str) -> str:
         return f"news_seen:{appid}"
 
+    @classmethod
+    def _target_delivery_state_key(
+        cls,
+        target: NotifyTarget,
+        source: str,
+        item_id: str,
+    ) -> str:
+        return f"delivery:{cls._target_ref(target.umo)}:{source}:{item_id}"
+
+    def _query_error_notice_due(
+        self,
+        state: dict[str, str],
+        target: NotifyTarget,
+        appid: str,
+    ) -> bool:
+        key = self._target_delivery_state_key(target, "query_error", appid)
+        try:
+            last_notified = float(state.get(key, "0"))
+        except (TypeError, ValueError):
+            last_notified = 0
+        return time.time() - last_notified >= 6 * 60 * 60
+
+    def _target_news_seen_gids(
+        self,
+        state: dict[str, str],
+        target: NotifyTarget,
+        appid: str,
+        items: list[NewsItem],
+    ) -> set[str]:
+        key = self._target_delivery_state_key(target, "news", appid)
+        uncertain_key = self._target_delivery_state_key(
+            target,
+            "news_uncertain",
+            appid,
+        )
+        if key not in state:
+            legacy_seen = self._decode_news_seen_state(
+                state.get(self._news_seen_state_key(appid), "")
+            )
+            if not legacy_seen:
+                legacy_gid = str(state.get(appid, "")).strip()
+                boundary_idx = next(
+                    (idx for idx, item in enumerate(items) if item.gid == legacy_gid),
+                    -1,
+                )
+                if boundary_idx >= 0:
+                    legacy_seen = [item.gid for item in items[boundary_idx:]]
+                elif legacy_gid:
+                    legacy_seen = [legacy_gid]
+            state[key] = self._encode_seen_gids(legacy_seen)
+        return set(
+            self._decode_news_seen_state(state.get(key, ""))
+            + self._decode_news_seen_state(state.get(uncertain_key, ""))
+        )
+
     def _news_seen_state_limit(self) -> int:
         try:
             limit = int(self._cfg("news_seen_state_limit", 120))
         except Exception:
             limit = 120
         return max(20, min(limit, 500))
+
+    def _encode_seen_gids(self, gids: list[str]) -> str:
+        unique_gids = list(dict.fromkeys(str(gid).strip() for gid in gids if str(gid).strip()))
+        return json.dumps(unique_gids[: self._news_seen_state_limit()], ensure_ascii=False)
 
     def _encode_news_seen_state(self, items: list[NewsItem]) -> str:
         gids: list[str] = []
@@ -1613,6 +1542,137 @@ class SteamUpdatePush(Star):
 
     def _free_games_display_timezone_name(self) -> str:
         return str(self._cfg("display_timezone", "")).strip()
+
+    def _free_games_local_date(self):
+        return datetime.now(self._get_display_timezone()).date()
+
+    def _load_free_games_history(self) -> dict[str, Any]:
+        path = self._free_games_history_path
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            self._log_warn("free_games", "history load failed", error=exc)
+            return {}
+        days = data.get("days") if isinstance(data, dict) else None
+        return days if isinstance(days, dict) else {}
+
+    def _save_free_games_observation(
+        self,
+        items: list[NewsItem] | None,
+    ) -> None:
+        today = self._free_games_local_date()
+        date_key = today.isoformat()
+        days = self._load_free_games_history()
+        existing = days.get(date_key)
+        if items is None:
+            if isinstance(existing, dict) and existing.get("status") == "success":
+                return
+            days[date_key] = {
+                "status": "failed",
+                "observed_at": datetime.now(timezone.utc).isoformat(),
+                "items": [],
+            }
+        else:
+            previous_items = (
+                existing.get("items", [])
+                if isinstance(existing, dict) and isinstance(existing.get("items"), list)
+                else []
+            )
+            by_gid: dict[str, dict[str, Any]] = {
+                str(item.get("gid") or ""): item
+                for item in previous_items
+                if isinstance(item, dict) and str(item.get("gid") or "")
+            }
+            for item in items:
+                gid = self._stable_news_gid(item)
+                by_gid[gid] = {
+                    "gid": gid,
+                    "title": item.title[:300],
+                    "url": item.url[:2000],
+                    "contents": item.contents[:3000],
+                    "date": int(item.date or 0),
+                    "appid": str(item.appid or "")[:20],
+                }
+            days[date_key] = {
+                "status": "success",
+                "observed_at": datetime.now(timezone.utc).isoformat(),
+                "items": list(by_gid.values())[:100],
+            }
+
+        oldest = (today - timedelta(days=6)).isoformat()
+        days = {
+            key: value
+            for key, value in days.items()
+            if isinstance(key, str) and key >= oldest and key <= date_key
+        }
+        path = self._free_games_history_path
+        temp_path = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            temp_path.write_text(
+                json.dumps({"days": days}, ensure_ascii=False, indent=2),
+                encoding="utf-8",
+            )
+            temp_path.replace(path)
+        except OSError as exc:
+            self._log_warn("free_games", "history save failed", error=exc)
+            try:
+                temp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _get_free_games_calendar(self) -> list[dict[str, Any]]:
+        today = self._free_games_local_date()
+        records = self._load_free_games_history()
+        result: list[dict[str, Any]] = []
+        for offset in range(6, -1, -1):
+            date_key = (today - timedelta(days=offset)).isoformat()
+            record = records.get(date_key)
+            if not isinstance(record, dict):
+                result.append({"date": date_key, "status": "unknown", "items": []})
+                continue
+            status = record.get("status")
+            result.append(
+                {
+                    "date": date_key,
+                    "status": status if status in {"success", "failed"} else "unknown",
+                    "observed_at": record.get("observed_at"),
+                    "items": record.get("items", [])
+                    if isinstance(record.get("items"), list)
+                    else [],
+                }
+            )
+        return result
+
+    def _format_free_games_history_message(self) -> str:
+        if not self._free_games_enabled():
+            notice = "免费游戏采集已关闭，已有记录可能不完整。\n"
+        else:
+            notice = ""
+        calendar = self._get_free_games_calendar()
+        lines = [notice + "近7天限时免费游戏记录（按展示时区）"]
+        for day in calendar:
+            lines.append(f"\n{day['date']}")
+            if day["status"] == "failed":
+                lines.append("查询失败，无法确认")
+            elif day["status"] == "unknown":
+                lines.append("暂无记录")
+            elif not day["items"]:
+                lines.append("当天未发现限时免费游戏")
+            else:
+                for item in day["items"]:
+                    title = str(item.get("title") or "未知游戏").strip()
+                    contents = str(item.get("contents") or "").strip()
+                    url = str(item.get("url") or "").strip()
+                    lines.append(title)
+                    if contents:
+                        lines.append(contents)
+                    if url:
+                        lines.append(url)
+        message = "\n".join(lines)
+        return message if len(message) <= 3800 else message[:3780].rstrip() + "\n…内容过长，已截断"
 
     @staticmethod
     def _system_tzinfo():
@@ -1880,19 +1940,49 @@ class SteamUpdatePush(Star):
 
     async def _fetch_news(self, appid: str, count: int, only_today: bool = True) -> list[NewsItem]:
         if not self._client:
-            self._log_warn("fetch", "http client not ready", appid=appid)
-            return []
+            raise RuntimeError("Steam HTTP client is not ready")
 
-        api_items = await self._fetch_news_api(appid, count)
+        api_error: Exception | None = None
+        try:
+            api_items = await self._fetch_news_api(appid, count)
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            api_error = exc
+            api_items = []
+            self._log_warn(
+                "fetch",
+                "Steam News API failed",
+                appid=appid,
+                error=self._exc_text(exc),
+            )
+
         source = "api"
         items = api_items
         if not items and self._enable_feed_fallback():
-            self._log_debug("fetch", "api empty, fallback to feed", appid=appid)
-            items = await self._fetch_news_feed(appid, count)
-            source = "feed"
+            self._log_debug("fetch", "api empty or failed, fallback to feed", appid=appid)
+            try:
+                items = await self._fetch_news_feed(appid, count)
+                source = "feed"
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if api_error is not None:
+                    raise RuntimeError(
+                        f"Steam News API and feed both failed for AppID {appid}"
+                    ) from exc
+                self._log_warn(
+                    "fetch",
+                    "Steam feed fallback failed after an empty API response",
+                    appid=appid,
+                    error=self._exc_text(exc),
+                )
+                items = []
+        elif api_error is not None:
+            raise RuntimeError(f"Steam News API failed for AppID {appid}") from api_error
 
         if not items:
-            self._log_warn("fetch", "no news from api/feed", appid=appid, only_today=only_today)
+            self._log_debug("fetch", "query succeeded with no news", appid=appid, only_today=only_today)
             return []
 
         items = self._normalize_news_items(items)
@@ -1924,14 +2014,17 @@ class SteamUpdatePush(Star):
             resp.raise_for_status()
             payload = resp.json()
         except Exception as exc:
+            self._save_free_games_observation(None)
             self._log_warn("free_games", "request failed", error=self._exc_text(exc))
             return None
         if isinstance(payload, dict):
             if self._is_no_active_free_games_payload(payload):
+                self._save_free_games_observation([])
                 return []
             payload = self._extract_free_games_payload_list(payload)
 
         if not isinstance(payload, list):
+            self._save_free_games_observation(None)
             self._log_warn("free_games", "unexpected payload", payload_type=type(payload).__name__)
             return None
 
@@ -1940,6 +2033,7 @@ class SteamUpdatePush(Star):
             if isinstance(entry, dict) and self._is_free_game_active(entry)
         ]
         if not active_entries:
+            self._save_free_games_observation([])
             return []
 
         open_urls: list[str] = []
@@ -1996,6 +2090,7 @@ class SteamUpdatePush(Star):
         ]
         items = self._normalize_news_items(items)
         items.sort(key=lambda item: (item.date, item.title), reverse=True)
+        self._save_free_games_observation(items)
         return items
 
     @staticmethod
@@ -2427,10 +2522,11 @@ class SteamUpdatePush(Star):
             image_url=preview_url,
         )
 
-    async def _fetch_workshop_news_items(self) -> list[NewsItem]:
+    async def _fetch_workshop_news_items(self, item_ids: list[str] | None = None) -> list[NewsItem]:
         if not self._workshop_enabled():
             return []
-        item_ids = self._normalize_workshop_item_ids(self._cfg("workshop_item_ids", []))
+        if item_ids is None:
+            item_ids = self._normalize_workshop_item_ids(self._cfg("workshop_item_ids", []))
         if not item_ids:
             return []
         details = await self._fetch_workshop_details(item_ids)
@@ -2565,18 +2661,36 @@ class SteamUpdatePush(Star):
             data = resp.json()
         except Exception as exc:
             self._log_warn("fetch_api", "request failed", appid=appid, error=self._exc_text(exc), has_key=has_key)
-            return []
+            raise
 
-        items = data.get("appnews", {}).get("newsitems", []) or []
+        if not isinstance(data, dict):
+            raise ValueError("Steam News API response is not an object")
+        appnews = data.get("appnews")
+        if not isinstance(appnews, dict):
+            raise ValueError("Steam News API response is missing appnews")
+        items = appnews.get("newsitems", []) or []
+        if not isinstance(items, list):
+            raise ValueError("Steam News API newsitems is not a list")
+
         results: list[NewsItem] = []
+        skipped_external = 0
         for item in items:
+            if not isinstance(item, dict):
+                continue
+            url = str(item.get("url", ""))
+            if self._is_external_news(
+                url,
+                bool(item.get("is_external_url", False)),
+            ):
+                skipped_external += 1
+                continue
             contents = str(item.get("contents", ""))
             image_candidates = self._extract_news_image_candidates(contents)
             results.append(
                 NewsItem(
                     gid=str(item.get("gid", "")),
                     title=str(item.get("title", "")),
-                    url=str(item.get("url", "")),
+                    url=url,
                     contents=contents,
                     date=int(item.get("date", 0)),
                     appid=str(appid),
@@ -2590,6 +2704,7 @@ class SteamUpdatePush(Star):
             appid=appid,
             status=resp.status_code,
             item_count=len(results),
+            skipped_external=skipped_external,
             has_key=has_key,
         )
         return results
@@ -2608,11 +2723,39 @@ class SteamUpdatePush(Star):
     @staticmethod
     def _gid_from_feed(link: str, title: str, ts: int) -> str:
         link = (link or "").strip()
+        official_gid = SteamUpdatePush._official_announcement_gid(link)
+        if official_gid:
+            return official_gid
         match = re.search(r"/view/(\d+)", link)
         if match:
             return match.group(1)
         raw = f"{link}|{title}|{ts}"
         return hashlib.sha1(raw.encode("utf-8", errors="ignore")).hexdigest()[:20]
+
+    @staticmethod
+    def _official_announcement_gid(url: str) -> str:
+        try:
+            parsed = urlparse(str(url or ""))
+        except ValueError:
+            return ""
+        if parsed.hostname not in {"steamstore-a.akamaihd.net", "store.steampowered.com"}:
+            return ""
+        match = re.fullmatch(
+            r"/news/externalpost/steam_community_announcements/(\d+)/?",
+            parsed.path,
+        )
+        return match.group(1) if match else ""
+
+    @staticmethod
+    def _is_external_news(url: str, is_external_url: bool = False) -> bool:
+        # Steam's own announcement redirects are also marked external by the
+        # News API. Keep those while continuing to exclude third-party feeds.
+        if SteamUpdatePush._official_announcement_gid(url):
+            return False
+        if is_external_url:
+            return True
+        path = urlparse(str(url or "")).path.lower().rstrip("/")
+        return "/news/externalpost/" in f"{path}/"
 
     @staticmethod
     def _parse_feed_pub_ts(pub_date: str) -> int:
@@ -2659,20 +2802,26 @@ class SteamUpdatePush(Star):
             body = resp.text
         except Exception as exc:
             self._log_warn("fetch_feed", "request failed", appid=appid, error=self._exc_text(exc))
-            return []
+            raise
 
         try:
             root = ET.fromstring(body)
         except Exception as exc:
             self._log_warn("fetch_feed", "xml parse failed", appid=appid, error=exc)
-            return []
+            raise
 
         items = root.findall(".//item")
         max_count = max(1, count)
         results: list[NewsItem] = []
-        for item in items[:max_count]:
+        skipped_external = 0
+        for item in items:
+            if len(results) >= max_count:
+                break
             title = (item.findtext("title") or "").strip()
             link = (item.findtext("link") or "").strip()
+            if self._is_external_news(link):
+                skipped_external += 1
+                continue
             pub_date = (item.findtext("pubDate") or "").strip()
             desc = (item.findtext("description") or "").strip()
             ts = self._parse_feed_pub_ts(pub_date)
@@ -2696,6 +2845,7 @@ class SteamUpdatePush(Star):
             appid=appid,
             status=resp.status_code,
             item_count=len(results),
+            skipped_external=skipped_external,
         )
         return results
 
@@ -2733,55 +2883,327 @@ class SteamUpdatePush(Star):
 
     def _normalize_appids(self, raw_list: Any) -> list[str]:
         appids: list[str] = []
+        seen: set[str] = set()
         for item in raw_list or []:
             val = str(item).strip()
-            if not val:
+            if not val or val in seen:
                 continue
+            seen.add(val)
             appids.append(val)
         return appids
 
+    async def _fetch_news_for_appids(
+        self,
+        appids: list[str],
+        count: int,
+        *,
+        only_today: bool,
+        trace: str = "",
+    ) -> tuple[dict[str, list[NewsItem]], set[str]]:
+        if not appids:
+            return {}, set()
+
+        semaphore = self._get_news_query_semaphore()
+
+        async def fetch_one(appid: str) -> tuple[str, list[NewsItem]]:
+            started = time.perf_counter()
+            async with semaphore:
+                items = await self._fetch_news(
+                    appid,
+                    count,
+                    only_today=only_today,
+                )
+            self._log_debug(
+                "fetch",
+                "appid query finished",
+                trace=trace,
+                appid=appid,
+                item_count=len(items),
+                ms=int((time.perf_counter() - started) * 1000),
+                only_today=only_today,
+            )
+            return appid, items
+
+        results = await asyncio.gather(
+            *(fetch_one(appid) for appid in appids),
+            return_exceptions=True,
+        )
+        updates_by_app: dict[str, list[NewsItem]] = {}
+        error_count = 0
+        for appid, result in zip(appids, results):
+            if isinstance(result, BaseException):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                error_count += 1
+                self._log_warn(
+                    "fetch",
+                    "appid query failed",
+                    trace=trace,
+                    appid=appid,
+                    error_type=type(result).__name__,
+                )
+                continue
+            result_appid, items = result
+            updates_by_app[result_appid] = items
+        self._log_debug(
+            "fetch",
+            "appid query batch finished",
+            trace=trace,
+            app_count=len(appids),
+            concurrency=self._game_query_concurrency(),
+            result_count=len(updates_by_app),
+            error_count=error_count,
+            only_today=only_today,
+        )
+        failed_appids = {
+            appid
+            for appid, result in zip(appids, results)
+            if isinstance(result, BaseException)
+        }
+        return updates_by_app, failed_appids
+
     def _appid_map_path(self) -> Path:
+        return self._data_dir / "appid_name_map.json"
+
+    def _bundled_appid_map_path(self) -> Path:
         return Path(__file__).with_name("appid_map.json")
+
+    def _load_manual_appid_name_map(self) -> dict[str, Any]:
+        path = self._manual_appid_name_map_path
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError) as exc:
+            self._debug(f"load manual appid map failed: {exc}")
+            return {}
+        return (
+            {str(key): value for key, value in data.items()}
+            if isinstance(data, dict)
+            else {}
+        )
 
     def _load_appid_name_map(self) -> dict[str, Any]:
         if self._appid_name_map is not None:
             return self._appid_name_map
-        path = self._appid_map_path()
-        if path.exists():
+
+        bundled_map: dict[str, Any] = {}
+        bundled_path = self._bundled_appid_map_path()
+        if bundled_path.exists():
             try:
-                self._appid_name_map = json.loads(path.read_text(encoding="utf-8"))
-                if isinstance(self._appid_name_map, dict):
-                    return self._appid_name_map
+                data = json.loads(bundled_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    bundled_map = {str(key): value for key, value in data.items()}
+                else:
+                    self._debug("load bundled appid map failed: root is not an object")
             except Exception as exc:
-                self._debug(f"load appid map failed: {exc}")
-        self._appid_name_map = {}
+                self._debug(f"load bundled appid map failed: {exc}")
+
+        cached_map: dict[str, Any] = {}
+        cache_path = self._appid_map_path()
+        if cache_path.exists():
+            try:
+                data = json.loads(cache_path.read_text(encoding="utf-8"))
+                if isinstance(data, dict):
+                    cached_map = {str(key): value for key, value in data.items()}
+                else:
+                    self._debug("load appid name cache failed: root is not an object")
+            except Exception as exc:
+                self._debug(f"load appid name cache failed: {exc}")
+
+        # Bundled/manual names take precedence; the data-dir file stores fetched names.
+        merged_map = dict(cached_map)
+        for appid, bundled_value in bundled_map.items():
+            cached_value = cached_map.get(appid)
+            if isinstance(bundled_value, dict) and isinstance(cached_value, dict):
+                merged_map[appid] = {**cached_value, **bundled_value}
+            else:
+                merged_map[appid] = bundled_value
+        self._auto_appid_name_map = deepcopy(merged_map)
+        for appid, manual_value in self._load_manual_appid_name_map().items():
+            automatic_value = merged_map.get(appid)
+            if isinstance(manual_value, dict) and isinstance(automatic_value, dict):
+                merged_map[appid] = {**automatic_value, **manual_value}
+            else:
+                merged_map[appid] = manual_value
+        self._appid_name_map = merged_map
         return self._appid_name_map
 
     def _save_appid_name_map(self) -> None:
-        if self._appid_name_map is None:
+        if self._auto_appid_name_map is None:
             return
         try:
             path = self._appid_map_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(
-                json.dumps(self._appid_name_map, ensure_ascii=False, indent=2),
+                json.dumps(self._auto_appid_name_map, ensure_ascii=False, indent=2),
                 encoding="utf-8",
             )
         except Exception as exc:
             self._debug(f"save appid map failed: {exc}")
 
-    def _load_name_cache(self) -> dict[str, str]:
+    def _load_name_cache(self) -> dict[str, Any]:
         if self._name_cache is not None:
             return self._name_cache
         if self._name_cache_path.exists():
             try:
                 data = json.loads(self._name_cache_path.read_text(encoding="utf-8"))
                 if isinstance(data, dict):
-                    self._name_cache = {str(k): str(v) for k, v in data.items()}
+                    self._name_cache = {str(k): v for k, v in data.items()}
                     return self._name_cache
             except Exception as exc:
                 self._debug(f"load name cache failed: {exc}")
         self._name_cache = {}
         return self._name_cache
+
+    def _get_name_cache_lock(self) -> asyncio.Lock:
+        lock = getattr(self, "_name_cache_lock", None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._name_cache_lock = lock
+        return lock
+
+    @staticmethod
+    def _app_name_fallback(appid: str) -> str:
+        return f"AppID {appid}"
+
+    @staticmethod
+    def _name_cache_value(value: Any) -> str:
+        if isinstance(value, str):
+            return value.strip()
+        if isinstance(value, dict):
+            return str(value.get("value") or "").strip()
+        return ""
+
+    def _get_negative_name_cache_value(self, value: Any) -> str | None:
+        if not isinstance(value, dict) or value.get("status") != "retry_exhausted":
+            return None
+        try:
+            retry_after = float(value.get("retry_after", 0))
+        except (TypeError, ValueError):
+            return None
+        if retry_after > time.time():
+            return self._name_cache_value(value) or None
+        return None
+
+    def _appdetails_retry_attempts(self) -> int:
+        try:
+            value = int(self._cfg("appdetails_retry_attempts", 3))
+        except Exception:
+            value = 3
+        return max(1, min(value, 5))
+
+    @staticmethod
+    def _is_retryable_appdetails_status(status_code: int) -> bool:
+        return status_code == 429 or status_code >= 500
+
+    @classmethod
+    def _is_retryable_appdetails_exception(cls, exc: Exception) -> bool:
+        if isinstance(exc, (httpx.RequestError, httpx.TimeoutException, ValueError)):
+            return True
+        if isinstance(exc, httpx.HTTPStatusError):
+            response = exc.response
+            return bool(response and cls._is_retryable_appdetails_status(response.status_code))
+        return False
+
+    async def _save_name_cache_value(self, cache_key: str, value: Any) -> None:
+        cache = self._load_name_cache()
+        async with self._get_name_cache_lock():
+            cache[cache_key] = value
+            self._save_name_cache()
+
+    async def _query_app_name_by_lang(self, appid: str, lang: str) -> str:
+        appid_map = self._load_appid_name_map()
+        cache_key = f"{appid}:{lang}"
+        attempts = self._appdetails_retry_attempts()
+        fallback = self._app_name_fallback(appid)
+
+        if not getattr(self, "_client", None):
+            return fallback
+
+        for attempt in range(1, attempts + 1):
+            try:
+                resp = await self._request_with_network_fallback(
+                    "GET",
+                    "https://store.steampowered.com/api/appdetails",
+                    params={"appids": appid, "l": lang},
+                    timeout=10,
+                )
+                if self._is_retryable_appdetails_status(resp.status_code):
+                    resp.raise_for_status()
+                if 400 <= resp.status_code < 500:
+                    resp.raise_for_status()
+                    return fallback
+                resp.raise_for_status()
+                data = resp.json()
+                entry = data.get(str(appid)) or data.get(int(appid)) or {}
+                if not isinstance(entry, dict):
+                    raise ValueError("invalid appdetails entry")
+                if entry.get("success") is False:
+                    return fallback
+                if not entry.get("success") or not isinstance(entry.get("data"), dict):
+                    raise ValueError("incomplete appdetails response")
+                name = str(entry["data"].get("name", "")).strip()
+                if not name:
+                    return fallback
+
+                await self._save_name_cache_value(cache_key, name)
+                async with self._get_name_cache_lock():
+                    current = appid_map.get(str(appid))
+                    if isinstance(current, dict):
+                        current[str(lang)] = name
+                    elif current:
+                        current = {"default": str(current), str(lang): name}
+                    else:
+                        current = {str(lang): name}
+                    appid_map[str(appid)] = current
+                    if self._auto_appid_name_map is None:
+                        self._auto_appid_name_map = {}
+                    automatic = self._auto_appid_name_map.get(str(appid))
+                    if isinstance(automatic, dict):
+                        automatic[str(lang)] = name
+                    elif automatic:
+                        self._auto_appid_name_map[str(appid)] = {
+                            "default": str(automatic),
+                            str(lang): name,
+                        }
+                    else:
+                        self._auto_appid_name_map[str(appid)] = {str(lang): name}
+                    self._save_appid_name_map()
+                return name
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                if not self._is_retryable_appdetails_exception(exc):
+                    self._log_debug(
+                        "appdetails",
+                        "non-retryable name query failure",
+                        appid=appid,
+                        error_type=type(exc).__name__,
+                    )
+                    return fallback
+                self._log_debug(
+                    "appdetails",
+                    "name query attempt failed",
+                    appid=appid,
+                    attempt=attempt,
+                    attempts=attempts,
+                    error_type=type(exc).__name__,
+                )
+                if attempt < attempts:
+                    await asyncio.sleep(2)
+
+        now = int(time.time())
+        await self._save_name_cache_value(
+            cache_key,
+            {
+                "value": fallback,
+                "status": "retry_exhausted",
+                "failed_at": now,
+                "retry_after": now + 600,
+            },
+        )
+        return fallback
 
     def _save_name_cache(self) -> None:
         if self._name_cache is None:
@@ -2810,6 +3232,10 @@ class SteamUpdatePush(Star):
 
     async def _get_app_name_by_lang(self, appid: str, lang: str) -> str:
         lang = str(lang or "schinese").strip().lower() or "schinese"
+        appid = str(appid or "").strip()
+        fallback = self._app_name_fallback(appid)
+        if not appid.isdigit():
+            return fallback
         appid_map = self._load_appid_name_map()
         mapped = self._pick_name_from_map(appid_map.get(str(appid)), lang)
         if mapped:
@@ -2818,43 +3244,28 @@ class SteamUpdatePush(Star):
         cache = self._load_name_cache()
         cache_key = f"{appid}:{lang}"
         if cache_key in cache:
-            return cache[cache_key]
+            cached_name = self._name_cache_value(cache[cache_key])
+            if isinstance(cache[cache_key], str) and cached_name:
+                return cached_name
+            negative_name = self._get_negative_name_cache_value(cache[cache_key])
+            if negative_name:
+                return negative_name
 
-        if not self._client:
-            return f"AppID {appid}"
+        inflight = getattr(self, "_app_name_inflight", None)
+        if inflight is None:
+            inflight = {}
+            self._app_name_inflight = inflight
+        existing = inflight.get(cache_key)
+        if existing is not None and not existing.done():
+            return await existing
 
+        task = asyncio.create_task(self._query_app_name_by_lang(appid, lang))
+        inflight[cache_key] = task
         try:
-            resp = await self._request_with_network_fallback(
-                "GET",
-                "https://store.steampowered.com/api/appdetails",
-                params={"appids": appid, "l": lang},
-                timeout=10,
-            )
-            resp.raise_for_status()
-            data = resp.json()
-            entry = data.get(str(appid)) or data.get(int(appid)) or {}
-            if entry.get("success") and isinstance(entry.get("data"), dict):
-                name = str(entry["data"].get("name", "")).strip()
-                if name:
-                    cache[cache_key] = name
-                    self._save_name_cache()
-                    try:
-                        current = appid_map.get(str(appid))
-                        if isinstance(current, dict):
-                            current[str(lang)] = name
-                        elif current:
-                            current = {"default": str(current), str(lang): name}
-                        else:
-                            current = {str(lang): name}
-                        appid_map[str(appid)] = current
-                        self._save_appid_name_map()
-                    except Exception as exc:
-                        self._debug(f"update appid map failed: {exc}")
-                    return name
-        except Exception as exc:
-            self._debug(f"fetch app name failed ({appid}): {exc}")
-
-        return f"AppID {appid}"
+            return await task
+        finally:
+            if inflight.get(cache_key) is task:
+                inflight.pop(cache_key, None)
 
     async def _get_app_name(self, appid: str) -> str:
         lang = str(self._cfg("steam_lang", "schinese")).strip().lower() or "schinese"
@@ -2930,22 +3341,158 @@ class SteamUpdatePush(Star):
             text = text.replace("{" + key + "}", value)
         return text
 
-    def _build_llm_input(self, app_name: str, appid: str, items: list[NewsItem]) -> str:
-        lines: list[str] = [f"游戏：{app_name}", f"AppID：{appid}", ""]
-        for item in items:
-            if item.title:
-                lines.append(f"标题：{item.title}")
-            if item.date:
-                lines.append(f"时间：{self._format_time(item.date)}")
-            content = self._format_news_text(item.contents)
-            if content:
-                lines.append(content)
-            if item.url:
-                lines.append(f"链接：{item.url}")
-            lines.append("")
-        return "\n".join(lines).strip()
+    def _build_llm_input(
+        self,
+        items: list[NewsItem],
+    ) -> tuple[str, list[str]]:
+        try:
+            max_chars = int(self._cfg("llm_input_max_chars", 8000))
+        except (TypeError, ValueError):
+            max_chars = 8000
+        max_chars = max(1000, min(max_chars, 20000))
+        records: list[list[str]] = []
+        ids: list[str] = []
+        used_ids: set[str] = set()
+        for index, item in enumerate(items, start=1):
+            stable_key = str(item.gid or "").strip() or (
+                f"{item.appid}|{item.title}|{item.date}|{item.url}"
+            )
+            item_id = hashlib.sha256(stable_key.encode("utf-8")).hexdigest()[:16]
+            if item_id in used_ids:
+                item_id = f"{item_id}-{index}"
+            used_ids.add(item_id)
+            ids.append(item_id)
+            records.append(
+                [
+                    item_id,
+                    str(item.title or "").strip(),
+                    self._format_news_text(item.contents),
+                ]
+            )
 
-    async def _call_llm(self, prompt: str, umo: str | None) -> str | None:
+        serialized = json.dumps(records, ensure_ascii=False, separators=(",", ":"))
+        while len(serialized) > max_chars:
+            content_record = max(records, key=lambda record: len(record[2]), default=None)
+            if not content_record or not content_record[2]:
+                break
+            excess = len(serialized) - max_chars
+            keep_chars = max(0, len(content_record[2]) - excess - 1)
+            content_record[2] = (
+                content_record[2][:keep_chars].rstrip() + "…"
+                if keep_chars
+                else ""
+            )
+            serialized = json.dumps(records, ensure_ascii=False, separators=(",", ":"))
+        while len(serialized) > max_chars:
+            title_record = max(records, key=lambda record: len(record[1]), default=None)
+            if not title_record or not title_record[1]:
+                break
+            excess = len(serialized) - max_chars
+            keep_chars = max(0, len(title_record[1]) - excess - 1)
+            title_record[1] = title_record[1][:keep_chars].rstrip() + ("…" if keep_chars else "")
+            serialized = json.dumps(records, ensure_ascii=False, separators=(",", ":"))
+        return serialized, ids
+
+    @staticmethod
+    def _llm_cache_key(provider_id: str, prompt: str, max_tokens: int) -> str:
+        payload = json.dumps(
+            {
+                "version": 2,
+                "provider_id": provider_id,
+                "max_tokens": max_tokens,
+                "prompt": prompt,
+            },
+            ensure_ascii=False,
+            sort_keys=True,
+        )
+        return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+    def _load_llm_cache(self) -> dict[str, dict[str, Any]]:
+        if self._llm_cache is not None:
+            return self._llm_cache
+        cache: dict[str, dict[str, Any]] = {}
+        if self._llm_cache_path.exists():
+            try:
+                data = json.loads(self._llm_cache_path.read_text(encoding="utf-8"))
+                entries = (
+                    data.get("entries")
+                    if isinstance(data, dict) and data.get("version") == 2
+                    else None
+                )
+                if isinstance(entries, dict):
+                    now = time.time()
+                    for key, value in entries.items():
+                        if not isinstance(key, str) or not isinstance(value, dict):
+                            continue
+                        try:
+                            created_at = float(value.get("created_at", 0))
+                        except (TypeError, ValueError):
+                            continue
+                        text = str(value.get("text", "")).strip()
+                        if text and 0 <= now - created_at <= 86400:
+                            cache[key] = {"created_at": created_at, "text": text}
+                    while len(cache) > 256:
+                        cache.pop(next(iter(cache)))
+            except (OSError, UnicodeError, json.JSONDecodeError) as exc:
+                self._log_warn(
+                    "llm_cache",
+                    "load failed; starting with an empty cache",
+                    error_type=type(exc).__name__,
+                )
+        self._llm_cache = cache
+        return cache
+
+    def _get_cached_llm_result(
+        self,
+        cache_key: str,
+        expected_ids: set[str],
+    ) -> str | None:
+        cache = self._load_llm_cache()
+        entry = cache.get(cache_key)
+        if entry is None:
+            return None
+        if time.time() - float(entry["created_at"]) > 86400:
+            cache.pop(cache_key, None)
+            return None
+        text = str(entry["text"])
+        parsed = self._parse_llm_news_batch(text, expected_ids)
+        if parsed is None or set(parsed) != expected_ids:
+            cache.pop(cache_key, None)
+            return None
+        cache.pop(cache_key)
+        cache[cache_key] = entry
+        return text
+
+    def _save_llm_cache_result(self, cache_key: str, text: str) -> None:
+        cache = self._load_llm_cache()
+        cache.pop(cache_key, None)
+        cache[cache_key] = {"created_at": time.time(), "text": text}
+        while len(cache) > 256:
+            cache.pop(next(iter(cache)))
+        temp_path = self._llm_cache_path.with_suffix(".tmp")
+        try:
+            temp_path.write_text(
+                json.dumps(
+                    {"version": 2, "entries": cache},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ),
+                encoding="utf-8",
+            )
+            temp_path.replace(self._llm_cache_path)
+        except (OSError, UnicodeError, TypeError, ValueError) as exc:
+            self._log_warn(
+                "llm_cache",
+                "save failed",
+                error_type=type(exc).__name__,
+            )
+
+    async def _call_llm(
+        self,
+        prompt: str,
+        umo: str | None,
+        expected_ids: set[str],
+    ) -> str | None:
         provider_id = await self._resolve_llm_provider_id(umo)
         if not provider_id:
             providers = self._list_llm_provider_ids()
@@ -2956,6 +3503,51 @@ class SteamUpdatePush(Star):
             return None
         max_chars = int(self._cfg("content_max_chars", 800))
         max_tokens = min(2048, max(256, max_chars * 2))
+        cache_key = self._llm_cache_key(provider_id, prompt, max_tokens)
+        cached_text = self._get_cached_llm_result(cache_key, expected_ids)
+        if cached_text:
+            self._log_debug("llm", "cache hit", provider_id=provider_id)
+            return cached_text
+        inflight = self._llm_inflight.get(cache_key)
+        if inflight is not None and not inflight.done():
+            return await asyncio.shield(inflight)
+        task = asyncio.create_task(
+            self._request_and_cache_llm(
+                cache_key,
+                provider_id,
+                prompt,
+                max_tokens,
+                expected_ids,
+            )
+        )
+        self._llm_inflight[cache_key] = task
+        return await asyncio.shield(task)
+
+    async def _request_and_cache_llm(
+        self,
+        cache_key: str,
+        provider_id: str,
+        prompt: str,
+        max_tokens: int,
+        expected_ids: set[str],
+    ) -> str | None:
+        task = asyncio.current_task()
+        try:
+            text = await self._request_llm(provider_id, prompt, max_tokens)
+            parsed = self._parse_llm_news_batch(text, expected_ids) if text else None
+            if parsed is not None and set(parsed) == expected_ids:
+                self._save_llm_cache_result(cache_key, text)
+            return text
+        finally:
+            if self._llm_inflight.get(cache_key) is task:
+                self._llm_inflight.pop(cache_key, None)
+
+    async def _request_llm(
+        self,
+        provider_id: str,
+        prompt: str,
+        max_tokens: int,
+    ) -> str | None:
         t0 = time.perf_counter()
         try:
             resp = await asyncio.wait_for(
@@ -3006,21 +3598,15 @@ class SteamUpdatePush(Star):
         lines = normalized.split("\n")
         if (
             len(lines) >= 2
-            and re.fullmatch(r"```(?:text|markdown|plain)?[ \t]*", lines[0])
+            and re.fullmatch(r"```[^`]*", lines[0])
             and re.fullmatch(r"```[ \t]*", lines[-1])
         ):
             normalized = "\n".join(lines[1:-1]).strip()
         return normalized
 
     @staticmethod
-    def _llm_protocol_marker(line: str) -> tuple[str, str] | None:
-        match = re.match(
-            r"^[ \t]*【(?P<kind>标题|正文)】[ \t]*(?:(?:：|:)[ \t]*)?(?P<value>.*)$",
-            line,
-        )
-        if not match:
-            return None
-        return match.group("kind"), match.group("value")
+    def _strip_llm_protocol_value_prefix(text: str) -> str:
+        return re.sub(r"^[ \t]*(?:(?:：|:)[ \t]*)?", "", text, count=1)
 
     @staticmethod
     def _llm_protocol_marker_present(line: str) -> bool:
@@ -3045,45 +3631,71 @@ class SteamUpdatePush(Star):
         normalized = SteamUpdatePush._normalize_llm_news_response(text)
         if not normalized:
             return None
-        lines = normalized.split("\n")
-        marker_counts = {
-            "标题": sum(line.count("【标题】") for line in lines),
-            "正文": sum(line.count("【正文】") for line in lines),
-        }
-        if marker_counts["标题"] != 1 or marker_counts["正文"] != 1:
-            return None
-        markers = [
-            (idx, marker[0], marker[1])
-            for idx, line in enumerate(lines)
-            if (marker := SteamUpdatePush._llm_protocol_marker(line)) is not None
-        ]
-        title_markers = [marker for marker in markers if marker[1] == "标题"]
-        body_markers = [marker for marker in markers if marker[1] == "正文"]
-        if len(title_markers) != 1 or len(body_markers) != 1:
-            return None
-        title_idx, _, inline_title = title_markers[0]
-        body_idx, _, inline_body = body_markers[0]
-        if title_idx >= body_idx:
+        marker_pattern = re.compile(r"【(?P<kind>标题|正文)】")
+        markers = list(marker_pattern.finditer(normalized))
+        if [marker.group("kind") for marker in markers] != ["标题", "正文"]:
             return None
 
-        title = inline_title.strip()
-        title_region = lines[title_idx + 1 : body_idx]
-        nonempty_title_lines = [line.strip() for line in title_region if line.strip()]
-        if title:
-            if nonempty_title_lines:
-                return None
-        elif nonempty_title_lines:
-            if len(nonempty_title_lines) > 1:
-                return None
-            title = nonempty_title_lines[0]
-        body_lines = []
-        if inline_body.strip():
-            body_lines.append(inline_body)
-        body_lines.extend(lines[body_idx + 1 :])
-        body = "\n".join(body_lines).strip()
+        title_region = SteamUpdatePush._strip_llm_protocol_value_prefix(
+            normalized[markers[0].end() : markers[1].start()]
+        )
+        title_lines = [line.strip() for line in title_region.split("\n") if line.strip()]
+        if len(title_lines) > 1:
+            return None
+        title = title_lines[0] if title_lines else ""
+
+        body = SteamUpdatePush._strip_llm_protocol_value_prefix(
+            normalized[markers[1].end() :]
+        ).strip()
         if title and SteamUpdatePush._title_contains_han_characters(title):
             return title, body
         return "", body
+
+    @staticmethod
+    def _parse_llm_news_batch(
+        text: str,
+        expected_ids: set[str],
+    ) -> dict[str, tuple[str, str]] | None:
+        normalized = SteamUpdatePush._normalize_llm_news_response(text)
+        if not normalized:
+            return None
+        try:
+            payload = json.loads(normalized)
+        except (TypeError, ValueError):
+            return None
+        if not isinstance(payload, dict) or not isinstance(payload.get("items"), list):
+            return None
+
+        parsed: dict[str, tuple[str, str]] = {}
+        seen_ids: set[str] = set()
+        invalid_ids: set[str] = set()
+        for record in payload["items"]:
+            if not isinstance(record, dict):
+                continue
+            item_id = str(record.get("id", "")).strip()
+            if not item_id:
+                continue
+            if item_id not in expected_ids:
+                return None
+            if item_id in seen_ids:
+                invalid_ids.add(item_id)
+                parsed.pop(item_id, None)
+                continue
+            seen_ids.add(item_id)
+            title = record.get("title")
+            contents = record.get("content")
+            if not isinstance(title, str) or not isinstance(contents, str):
+                invalid_ids.add(item_id)
+                continue
+            title = title.strip()
+            contents = contents.strip()
+            if not title or not contents:
+                invalid_ids.add(item_id)
+                continue
+            parsed[item_id] = (title, contents)
+        for item_id in invalid_ids:
+            parsed.pop(item_id, None)
+        return parsed
 
     @staticmethod
     def _title_contains_han_characters(title: str) -> bool:
@@ -3103,27 +3715,86 @@ class SteamUpdatePush(Star):
             sections.append(AppSection(appid=appid, title=title, updates=updates))
         return sections
 
+    async def _build_query_error_sections(self, appids: set[str]) -> list[AppSection]:
+        ordered_appids = sorted(appids, key=lambda value: value)
+        names = await self._resolve_app_names(ordered_appids)
+        return [
+            AppSection(
+                appid=appid,
+                title=names.get(appid) or f"AppID {appid}",
+                updates=[],
+                query_error="Steam 查询失败，暂时无法获取公告",
+            )
+            for appid in ordered_appids
+        ]
+
     async def _build_sections_llm(
         self,
         appids: list[str],
         updates_by_app: dict[str, list[NewsItem]],
         umo: str | None,
+        llm_deadline: float | None = None,
     ) -> list[AppSection] | None:
         names = await self._resolve_app_names(appids)
         template = str(self._cfg("llm_prompt", "")).strip()
         if not template:
             self._debug("llm prompt empty, skip")
             return None
-        max_chars = int(self._cfg("content_max_chars", 800))
+        try:
+            max_chars = int(self._cfg("content_max_chars", 800))
+        except (TypeError, ValueError):
+            max_chars = 800
+        max_chars = max(1, max_chars)
+        deadline = (
+            llm_deadline
+            if llm_deadline is not None
+            else time.monotonic() + self._llm_round_timeout_sec()
+        )
         sections: list[AppSection] = []
+        budget_exhausted = False
         for appid in appids:
             items = updates_by_app.get(appid, [])
             title = names.get(appid) or f"AppID {appid}"
             if not items:
                 sections.append(AppSection(appid=appid, title=title, updates=[]))
                 continue
-            source_title = items[0].title or "更新内容"
-            raw_input = self._build_llm_input(title, appid, items)
+            if budget_exhausted:
+                sections.append(
+                    AppSection(
+                        appid=appid,
+                        title=title,
+                        updates=[
+                            replace(
+                                item,
+                                llm_notice="本轮 LLM 时间预算已耗尽，以下为原文",
+                            )
+                            for item in items
+                        ],
+                    )
+                )
+                continue
+
+            raw_input, item_ids = self._build_llm_input(items)
+            try:
+                input_max_chars = int(self._cfg("llm_input_max_chars", 8000))
+            except (TypeError, ValueError):
+                input_max_chars = 8000
+            input_max_chars = max(1000, min(input_max_chars, 20000))
+            if len(raw_input) > input_max_chars:
+                sections.append(
+                    AppSection(
+                        appid=appid,
+                        title=title,
+                        updates=[
+                            replace(
+                                item,
+                                llm_notice="公告批次超出 LLM 输入限制，以下为原文",
+                            )
+                            for item in items
+                        ],
+                    )
+                )
+                continue
             prompt = self._apply_prompt_template(
                 template,
                 {
@@ -3136,53 +3807,114 @@ class SteamUpdatePush(Star):
             )
             prompt = (
                 f"{prompt.rstrip()}\n\n"
-                "【输出格式】\n"
-                "严格按以下结构输出，不要输出其他内容：\n"
-                "【标题】\n"
-                "单个返回标题必须为“第一条公告原标题”的简体中文译文\n"
-                f"第一条公告原标题：{source_title}\n"
-                "标题必须使用简体中文\n"
-                "【正文】\n"
-                "正文继续遵循前述提示词的语言与格式要求\n"
-                "原标题含有汉字时，标题必须逐字保留原标题。"
+                "请忽略上方模板中与输出格式冲突的要求。输入是 JSON 数组，每条按 [公告 id, 原标题, 原正文] 排列。\n"
+                "必须逐条处理并保留所有 id，不得合并、遗漏或新增公告。只整理/翻译 title 和 content，"
+                "不要输出时间、链接或游戏名称。若原标题含有汉字，title 必须逐字保留原标题；"
+                "其他标题翻译成简体中文。content 遵循前述语言要求。\n"
+                "严格只输出以下 JSON，不要 Markdown 围栏或额外文字：\n"
+                '{"items":[{"id":"原 id","title":"处理后的标题","content":"处理后的正文"}]}'
             )
-            llm_text = await self._call_llm(prompt, umo)
-            if not llm_text:
-                sections.append(AppSection(appid=appid, title=title, updates=items))
-                continue
-            parsed_response = self._parse_llm_news_response(llm_text)
-            if parsed_response is not None:
-                parsed_title, parsed_contents = parsed_response
-                merged_title = (
-                    source_title
-                    if parsed_title and self._title_contains_han_characters(source_title)
-                    else parsed_title
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                budget_exhausted = True
+                sections.append(
+                    AppSection(
+                        appid=appid,
+                        title=title,
+                        updates=[
+                            replace(
+                                item,
+                                llm_notice="本轮 LLM 时间预算已耗尽，以下为原文",
+                            )
+                            for item in items
+                        ],
+                    )
                 )
-                merged_contents = parsed_contents
-            else:
-                merged_title = source_title
-                merged_contents = llm_text
-                if any(self._llm_protocol_marker_present(line) for line in self._normalize_llm_news_response(llm_text).split("\n")):
-                    merged_title = ""
-                    merged_contents = self._sanitize_llm_protocol_lines(llm_text)
-            latest_ts = max((it.date for it in items if it.date), default=items[0].date)
-            image_candidates: list[str] = []
-            for item in items:
-                for url in self._item_image_candidates(item):
-                    if url not in image_candidates:
-                        image_candidates.append(url)
-            image_url = image_candidates[0] if image_candidates else ""
-            merged = NewsItem(
-                gid=items[0].gid,
-                title=merged_title,
-                url=items[0].url,
-                contents=merged_contents,
-                date=latest_ts,
-                appid=items[0].appid,
-                image_url=image_url,
-                image_candidates=tuple(image_candidates),
-            )
-            sections.append(AppSection(appid=appid, title=title, updates=[merged]))
+                continue
+            try:
+                llm_text = await asyncio.wait_for(
+                    self._call_llm(prompt, umo, set(item_ids)),
+                    timeout=remaining,
+                )
+            except asyncio.TimeoutError:
+                llm_text = None
+                budget_exhausted = True
+                self._log_warn(
+                    "llm",
+                    "round time budget exhausted",
+                    appid=appid,
+                    timeout_sec=self._llm_round_timeout_sec(),
+                )
+            except Exception as exc:
+                llm_text = None
+                self._log_warn(
+                    "llm",
+                    "unexpected processing failure; preserving original announcements",
+                    appid=appid,
+                    error_type=type(exc).__name__,
+                )
+            if not llm_text:
+                self._log_warn(
+                    "llm",
+                    "using original news after processing failure",
+                    appid=appid,
+                )
+                sections.append(
+                    AppSection(
+                        appid=appid,
+                        title=title,
+                        updates=[
+                            replace(
+                                item,
+                                llm_notice=(
+                                    "本轮 LLM 时间预算已耗尽，以下为原文"
+                                    if budget_exhausted
+                                    else "LLM 请求失败或超时，以下为原文"
+                                ),
+                            )
+                            for item in items
+                        ],
+                    )
+                )
+                continue
+            parsed_items = self._parse_llm_news_batch(llm_text, set(item_ids))
+            batch_format_error = parsed_items is None
+            if parsed_items is None:
+                parsed_items = {}
+            processed: list[NewsItem] = []
+            for item, item_id in zip(items, item_ids):
+                parsed_item = parsed_items.get(item_id)
+                if parsed_item is None:
+                    processed.append(
+                        replace(
+                            item,
+                            llm_notice=(
+                                "LLM 返回格式异常，以下为原文"
+                                if batch_format_error
+                                else "LLM 未返回该公告的有效结果，以下为原文"
+                            ),
+                        )
+                    )
+                    continue
+                translated_title, translated_contents = parsed_item
+                if self._title_contains_han_characters(item.title):
+                    translated_title = item.title
+                elif not self._title_contains_han_characters(translated_title):
+                    processed.append(
+                        replace(
+                            item,
+                            llm_notice="LLM 标题翻译异常，以下为原文",
+                        )
+                    )
+                    continue
+                processed.append(
+                    replace(
+                        item,
+                        title=translated_title,
+                        contents=translated_contents,
+                    )
+                )
+            sections.append(AppSection(appid=appid, title=title, updates=processed))
         return sections
 
     async def _build_sections(
@@ -3190,10 +3922,16 @@ class SteamUpdatePush(Star):
         appids: list[str],
         updates_by_app: dict[str, list[NewsItem]],
         umo: str | None = None,
+        llm_deadline: float | None = None,
     ) -> list[AppSection]:
         mode = str(self._cfg("content_process_mode", "plugin")).lower().strip()
         if mode == "llm":
-            sections = await self._build_sections_llm(appids, updates_by_app, umo)
+            sections = await self._build_sections_llm(
+                appids,
+                updates_by_app,
+                umo,
+                llm_deadline,
+            )
             if sections is not None:
                 return sections
             self._debug("llm failed, fallback to plugin mode")
@@ -3213,13 +3951,17 @@ class SteamUpdatePush(Star):
         for sec in sections:
             is_free_games_sec = str(sec.appid).strip().lower() == "free_games"
             lines.append(f"【{sec.title}】")
+            if sec.llm_fallback:
+                lines.append("（LLM 处理失败，以下为原文）")
             if not sec.updates:
-                lines.append("暂无更新")
+                lines.append(sec.query_error or "暂无更新")
                 lines.append("")
                 continue
             for item in sec.updates:
                 if item.title:
                     lines.append(f"- {item.title}")
+                if item.llm_notice:
+                    lines.append(f"（{item.llm_notice}）")
                 if is_free_games_sec:
                     summary = self._summarize_free_game_text(item.contents, max_chars)
                 else:
@@ -3245,7 +3987,8 @@ class SteamUpdatePush(Star):
         card_kind: str = "game",
     ) -> bytes | None:
         t0 = time.perf_counter()
-        image_map = await self._prefetch_images(sections)
+        excluded_image_urls: set[str] = set()
+        image_map = await self._prefetch_images(sections, excluded_image_urls)
         t1 = time.perf_counter()
         if self._enable_app_headers():
             header_map = await self._prefetch_app_headers(sections)
@@ -3253,12 +3996,31 @@ class SteamUpdatePush(Star):
             header_map = {}
         t2 = time.perf_counter()
         loop = asyncio.get_running_loop()
-        rendered = await loop.run_in_executor(
-            None,
-            lambda: self._render_card_sync(
-                sections, publish_text, query_text, notice, image_map, header_map, card_kind
-            ),
-        )
+        while True:
+            rendered = await loop.run_in_executor(
+                None,
+                lambda: self._render_card_sync(
+                    sections, publish_text, query_text, notice, image_map, header_map, card_kind
+                ),
+            )
+            if rendered is not None:
+                break
+            selected_urls = self._selected_ordinary_image_urls(sections, image_map)
+            if not selected_urls:
+                break
+            rejected_url = max(
+                selected_urls,
+                key=lambda url: self._scaled_news_image_height(
+                    image_map[url], CARD_WIDTH - CARD_HORIZONTAL_PADDING * 2
+                ),
+            )
+            excluded_image_urls.add(rejected_url)
+            self._log_debug(
+                "render",
+                "retry card after image exceeded whole-card budget",
+                rejected_url=rejected_url,
+            )
+            image_map = await self._prefetch_images(sections, excluded_image_urls)
         t3 = time.perf_counter()
         self._log_debug(
             "render",
@@ -3379,8 +4141,8 @@ class SteamUpdatePush(Star):
         header_map: dict[str, PilImage.Image],
         card_kind: str = "game",
     ) -> bytes | None:
-        width = 900
-        padding = 52
+        width = CARD_WIDTH
+        padding = CARD_HORIZONTAL_PADDING
         header_h = 98
         max_text_width = width - padding * 2
         title_font = self._load_font(30, bold=True)
@@ -3540,8 +4302,26 @@ class SteamUpdatePush(Star):
         if not is_workshop_sec:
             game_name = str(sec.title or "").strip().strip("[]").strip("\u3010\u3011")
             blocks.append(RenderBlock("text", game_name, section_title_font, accent, 14))
+            if sec.llm_fallback:
+                blocks.append(
+                    RenderBlock(
+                        "text",
+                        "LLM 处理失败，以下为原文",
+                        small_font,
+                        (230, 176, 70),
+                        12,
+                    )
+                )
         if not sec.updates:
-            blocks.append(RenderBlock("text", "暂无更新", body_font, muted, 16))
+            blocks.append(
+                RenderBlock(
+                    "text",
+                    sec.query_error or "暂无更新",
+                    body_font,
+                    (230, 176, 70) if sec.query_error else muted,
+                    16,
+                )
+            )
             header_img = header_map.get(sec.appid)
             if header_img:
                 header_img = self._scale_image(header_img, image_max_width, max_img_h)
@@ -3563,12 +4343,21 @@ class SteamUpdatePush(Star):
                 body_size = int(getattr(body_font, "size", 18))
                 news_title_size = max(body_size + 1, min(section_size - 2, body_size + 6))
                 news_title_font = self._load_font(news_title_size, bold=True)
-                news_title = str(item.title or "").strip().strip("[]").strip("\u3010\u3011")
+                news_title = str(item.title or "").strip()
                 if news_title:
                     title_blocks = self._wrap_blocks(news_title, news_title_font, title_color, max_text_width)
                     if title_blocks:
                         title_blocks[-1].gap = 8
                         blocks.extend(title_blocks)
+            if item.llm_notice:
+                blocks.extend(
+                    self._wrap_blocks(
+                        item.llm_notice,
+                        small_font,
+                        (230, 176, 70),
+                        max_text_width,
+                    )
+                )
             if is_free_games_sec:
                 summary = self._summarize_free_game_text(item.contents, max_chars)
             else:
@@ -3826,6 +4615,24 @@ class SteamUpdatePush(Star):
                 return image_map[url]
         return None
 
+    def _selected_ordinary_image_urls(
+        self,
+        sections: list[AppSection],
+        image_map: dict[str, PilImage.Image],
+    ) -> list[str]:
+        selected: list[str] = []
+        for section in sections:
+            appid = str(section.appid).strip().lower()
+            if appid.startswith("workshop") or appid == "free_games":
+                continue
+            for item in section.updates:
+                for url in self._item_image_candidates(item):
+                    if url in image_map:
+                        if url not in selected:
+                            selected.append(url)
+                        break
+        return selected
+
     def _news_image_cache_path(self, url: str) -> Path:
         key = hashlib.sha1(url.encode("utf-8", errors="ignore")).hexdigest()
         return self._news_image_dir / f"{key}.bin"
@@ -3889,7 +4696,7 @@ class SteamUpdatePush(Star):
                 self._debug(f"read image cache failed: {url} {exc}")
         try:
             resp = await self._client.get(
-                url,
+                self._route_reverse_proxy_url(url),
                 timeout=self._news_image_timeout_sec(),
                 follow_redirects=True,
             )
@@ -3926,9 +4733,14 @@ class SteamUpdatePush(Star):
             self._mark_fail_cooldown(self._image_fail_until, url)
             return None
 
-    async def _prefetch_images(self, sections: list[AppSection]) -> dict[str, PilImage.Image]:
+    async def _prefetch_images(
+        self,
+        sections: list[AppSection],
+        excluded_urls: set[str] | None = None,
+    ) -> dict[str, PilImage.Image]:
         if not self._client:
             return {}
+        excluded_urls = excluded_urls or set()
         ordinary_candidates: list[list[str]] = []
         special_urls: list[str] = []
         max_imgs = int(self._cfg("image_max_per_item", 1))
@@ -3965,8 +4777,12 @@ class SteamUpdatePush(Star):
 
         async def _fetch_first(candidates: list[str]):
             for url in candidates:
+                if url in excluded_urls:
+                    continue
                 img = await _fetch_url(url)
-                if img:
+                if img and self._news_image_fits_card_budget(
+                    img, CARD_WIDTH - CARD_HORIZONTAL_PADDING * 2
+                ):
                     results[url] = img
                     return
 
@@ -4028,7 +4844,10 @@ class SteamUpdatePush(Star):
         max_bytes = 6_000_000
         for url in candidates:
             try:
-                resp = await self._client.get(url, timeout=self._header_download_timeout_sec())
+                resp = await self._client.get(
+                    self._route_reverse_proxy_url(url),
+                    timeout=self._header_download_timeout_sec(),
+                )
                 resp.raise_for_status()
                 if resp.headers.get("Content-Length"):
                     if int(resp.headers["Content-Length"]) > max_bytes:
@@ -4059,11 +4878,18 @@ class SteamUpdatePush(Star):
         return img.resize(new_size, PilImage.LANCZOS)
 
     @staticmethod
-    def _news_image_fits_card_budget(img: PilImage.Image, max_w: int) -> bool:
+    def _scaled_news_image_height(img: PilImage.Image, max_w: int) -> int:
         scaled_height = img.height
         if img.width > max_w:
             scaled_height = max(1, round(img.height * max_w / img.width))
-        return 900 * scaled_height <= MAX_CARD_RENDER_PIXELS
+        return scaled_height
+
+    @staticmethod
+    def _news_image_fits_card_budget(img: PilImage.Image, max_w: int) -> bool:
+        return (
+            CARD_WIDTH * SteamUpdatePush._scaled_news_image_height(img, max_w)
+            <= MAX_CARD_RENDER_PIXELS
+        )
 
     def _scale_news_image(self, img: PilImage.Image, max_w: int) -> PilImage.Image:
         if img.width <= max_w:
@@ -4177,14 +5003,16 @@ class SteamUpdatePush(Star):
         self,
         targets: list[NotifyTarget],
         text: str,
+        target_guard=None,
     ) -> PushResult:
         chain = MessageChain(chain=[Plain(text)])
-        return await self._push_chain(targets, chain)
+        return await self._push_chain(targets, chain, target_guard=target_guard)
 
     async def _push_image(
         self,
         targets: list[NotifyTarget],
         image_bytes: bytes,
+        target_guard=None,
     ) -> PushResult:
         path = self._save_temp_image(image_bytes)
         if not path:
@@ -4199,12 +5027,13 @@ class SteamUpdatePush(Star):
                 error_type=type(exc).__name__,
             )
             return PushResult([], list(targets))
-        return await self._push_chain(targets, chain)
+        return await self._push_chain(targets, chain, target_guard=target_guard)
 
     async def _push_chain(
         self,
         targets: list[NotifyTarget],
         chain: MessageChain,
+        target_guard=None,
     ) -> PushResult:
         self._log_debug(
             "push",
@@ -4214,63 +5043,45 @@ class SteamUpdatePush(Star):
         )
         succeeded: list[NotifyTarget] = []
         failed: list[NotifyTarget] = []
+        uncertain: list[NotifyTarget] = []
         for index, target in enumerate(targets, start=1):
-            sent = await self._send_to_target(
+            if target_guard and not target_guard(target):
+                continue
+            outcome = await self._send_to_target(
                 target,
                 chain,
                 target_index=index,
+                **({"target_guard": target_guard} if target_guard else {}),
             )
             fields = self._target_log_fields(
                 target.umo,
                 index,
                 legacy=bool(target.legacy_group_id),
             )
-            if sent:
+            if outcome is True:
                 succeeded.append(target)
                 self._log_debug("push", "target sent", **fields)
-            else:
+            elif outcome is False:
                 failed.append(target)
                 self._log_warn("push", "target failed", **fields)
-        return PushResult(succeeded, failed)
-
-    def _qq_official_group_route_unavailable(self, target: NotifyTarget) -> bool:
-        _, message_type, session_id = target.umo.split(":", 2)
-        if message_type != "GroupMessage":
-            return False
-        get_platform = getattr(self.context, "get_platform_inst", None)
-        platform = get_platform(target.platform_id) if callable(get_platform) else None
-        if platform is None or platform.meta().name not in {
-            "qq_official",
-            "qq_official_webhook",
-        }:
-            return False
-
-        # Stock AstrBot can report a matched adapter even when it skipped the send.
-        scenes = getattr(platform, "_session_scene", None)
-        message_ids = getattr(platform, "_session_last_message_id", None)
-        if not isinstance(scenes, dict) or not isinstance(message_ids, dict):
-            return False
-        group_id = session_id.rsplit("_", 1)[-1]
-        proactive = scenes.get(group_id) == "group" and getattr(
-            platform, "_allow_group_proactive_send", False,
-        )
-        return not (proactive or message_ids.get(group_id))
+            else:
+                uncertain.append(target)
+                self._log_warn("push", "target delivery outcome unknown", **fields)
+        return PushResult(succeeded, failed, uncertain)
 
     async def _send_to_target(
         self,
         target: NotifyTarget,
         chain: MessageChain,
         target_index: int,
-    ) -> bool:
+        target_guard=None,
+    ) -> bool | None:
         fields = self._target_log_fields(
             target.umo,
             target_index,
             legacy=bool(target.legacy_group_id),
         )
         try:
-            if self._qq_official_group_route_unavailable(target):
-                self._log_warn("send", "QQ Official group route unavailable", **fields)
-                return False
             sent = await self.context.send_message(
                 session=target.umo,
                 message_chain=chain,
@@ -4280,17 +5091,24 @@ class SteamUpdatePush(Star):
                 return True
             self._log_warn(
                 "send",
-                "session returned false",
+                "session returned non-confirming result",
+                result_type=type(sent).__name__,
                 **fields,
             )
+            return None
+        except NotImplementedError:
+            self._log_debug("send", "session route not implemented", **fields)
         except Exception as exc:
             self._log_warn(
                 "send",
-                "session failed",
+                "session delivery outcome unknown",
                 error_type=type(exc).__name__,
                 **fields,
             )
+            return None
 
+        if target_guard and not target_guard(target):
+            return False
         if not target.legacy_group_id:
             return False
         if target.platform_id != str(
@@ -4322,11 +5140,11 @@ class SteamUpdatePush(Star):
         except Exception as exc:
             self._log_warn(
                 "send",
-                "bot fallback failed",
+                "bot fallback delivery outcome unknown",
                 error_type=type(exc).__name__,
                 **fields,
             )
-            return False
+            return None
 
     def _save_temp_image(self, image_bytes: bytes) -> str | None:
         if not image_bytes:
@@ -4395,18 +5213,44 @@ class SteamUpdatePush(Star):
         text = "".join(parts).strip()
         return text
 
+    @filter.command("STEAM订阅", alias={"steam_sub"})
+    async def steam_subscriptions(self, event: AstrMessageEvent, args: GreedyStr):
+        """查看或管理当前会话的 Steam 订阅。"""
+        yield event.plain_result(await self._subscription_command(event, args))
+        event.stop_event()
+
+    @filter.command("STEAM全局订阅", alias={"steam_sub_global"})
+    async def steam_global_subscriptions(self, event: AstrMessageEvent, args: GreedyStr):
+        """AstrBot 管理员通过完整 UMO 管理指定会话。"""
+        yield event.plain_result(await self._subscription_command(event, args, global_scope=True))
+        event.stop_event()
+
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     async def steam_updates_on_group_message(self, event: AstrMessageEvent):
+        async for result in self._steam_updates_on_message(event):
+            yield result
+
+    @filter.event_message_type(filter.EventMessageType.PRIVATE_MESSAGE)
+    async def steam_updates_on_private_message(self, event: AstrMessageEvent):
+        async for result in self._steam_updates_on_message(event):
+            yield result
+
+    async def _steam_updates_on_message(self, event: AstrMessageEvent):
         game_commands = self._manual_game_query_commands()
         workshop_commands = self._manual_workshop_query_commands()
+        free_games_history_commands = self._manual_free_games_history_commands()
         text = self._normalize_manual_command_text(self._get_event_text(event))
         if not text:
             return
         is_game_cmd = self._match_command(text, game_commands)
         is_workshop_cmd = self._match_command(text, workshop_commands)
-        if not is_game_cmd and not is_workshop_cmd:
+        is_free_games_history_cmd = self._match_command(text, free_games_history_commands)
+        if not is_game_cmd and not is_workshop_cmd and not is_free_games_history_cmd:
             return
-        query_kind = "game" if is_game_cmd and not is_workshop_cmd else "workshop"
+        if is_free_games_history_cmd and not is_game_cmd and not is_workshop_cmd:
+            query_kind = "free_games_history"
+        else:
+            query_kind = "game" if is_game_cmd and not is_workshop_cmd else "workshop"
         if is_game_cmd and is_workshop_cmd:
             query_kind = "game"
             self._log_warn(
@@ -4437,27 +5281,28 @@ class SteamUpdatePush(Star):
             group_id=group_id,
             user_id=user_id,
         )
-        if not group_id:
-            self._log_warn("manual_cmd", "reject: no group id", command=text, user_id=user_id)
-            yield event.plain_result("请在群聊中使用该指令")
-            return
-
         if not bool(self._cfg("enable_push", True)):
             self._log_warn("manual_cmd", "reject: plugin disabled", group_id=group_id, user_id=user_id)
             yield event.plain_result("插件未启用")
             return
 
         event_umo = str(event.unified_msg_origin or "").strip()
-        if not self._manual_query_allowed(event_umo, group_id):
+        if query_kind == "free_games_history" and not group_id:
+            yield event.plain_result("近7天免费游戏记录仅支持群聊查询")
+            return
+        if not self._manual_query_allowed(event_umo):
             self._log_warn(
                 "manual_cmd",
-                "reject: group not allowed",
+                "reject: session not subscribed",
                 group_id=group_id,
                 user_id=user_id,
             )
-            yield event.plain_result("当前群未启用插件")
+            yield event.plain_result("当前会话未启用插件")
             return
 
+        if query_kind == "free_games_history":
+            yield event.plain_result(self._format_free_games_history_message())
+            return
         if query_kind == "workshop":
             yield event.plain_result("\u6b63\u5728\u67e5\u8be2\u521b\u610f\u5de5\u574a\u66f4\u65b0\uff0c\u8bf7\u7a0d\u540e...")
         else:
@@ -4514,4 +5359,6 @@ class SteamUpdatePush(Star):
 
 
 class Main(SteamUpdatePush):
-    pass
+    async def terminate(self):
+        # AstrBot checks the registered class's own methods during reload.
+        await super().terminate()

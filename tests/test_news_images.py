@@ -1,14 +1,24 @@
 import asyncio
-from io import BytesIO
+import json
 import sys
 import unittest
 import xml.etree.ElementTree as ET
+from io import BytesIO
+from unittest import mock
 
 import PIL as RealPIL
-from PIL import Image as RealPilImage, ImageDraw as RealImageDraw, ImageFont as RealImageFont
-from PIL import ImageFile as RealImageFile, PngImagePlugin as RealPngImagePlugin
+from PIL import Image as RealPilImage
+from PIL import ImageDraw as RealImageDraw
+from PIL import ImageFile as RealImageFile
+from PIL import ImageFont as RealImageFont
+from PIL import PngImagePlugin as RealPngImagePlugin
 
-from tests.test_free_games import _load_module
+from support import _load_module
+
+
+class _ImmediateExecutorLoop:
+    async def run_in_executor(self, executor, callback):
+        return callback()
 
 
 class _Response:
@@ -196,25 +206,59 @@ class NewsImageParsingTest(unittest.IsolatedAsyncioTestCase):
         first = "https://clan.fastly.steamstatic.com/images/100/first.png"
         second = "https://clan.fastly.steamstatic.com/images/100/second.png"
         plugin._request_with_network_fallback = self._async_return(
-            _Response(payload={"appnews": {"newsitems": [{
-                "gid": "1", "title": "Update", "url": "url-1",
-                "contents": f"[img]{first}[/img] [img]{second}[/img]", "date": 1,
-            }]}})
+            _Response(
+                payload={
+                    "appnews": {
+                        "newsitems": [
+                            {
+                                "gid": "1",
+                                "title": "Update",
+                                "url": "url-1",
+                                "contents": f"[img]{first}[/img] [img]{second}[/img]",
+                                "date": 1,
+                            }
+                        ]
+                    }
+                }
+            )
         )
         source = await plugin._fetch_news_api("123", 1)
         plugin._resolve_app_names = self._async_return({"123": "Game"})
-        plugin._cfg = lambda key, default=None: "{content}" if key == "llm_prompt" else default
+        plugin._cfg = lambda key, default=None: (
+            "{content}" if key == "llm_prompt" else default
+        )
         plugin._call_llm = self._async_return("Summary")
 
         sections = await plugin._build_sections_llm(["123"], {"123": source}, None)
 
-        self.assertEqual(plugin._item_image_candidates(sections[0].updates[0]), [first, second])
+        self.assertEqual(
+            plugin._item_image_candidates(sections[0].updates[0]), [first, second]
+        )
 
-    async def test_llm_merge_keeps_first_source_image_reference(self):
+    async def test_llm_preserves_each_announcements_own_image_reference(self):
         plugin = self._make_plugin()
         plugin._resolve_app_names = self._async_return({"123": "Game"})
-        plugin._cfg = lambda key, default=None: "{content}" if key == "llm_prompt" else default
-        plugin._call_llm = self._async_return("Summary")
+        plugin._cfg = lambda key, default=None: (
+            "{content}" if key == "llm_prompt" else default
+        )
+        plugin._call_llm = self._async_return(
+            json.dumps(
+                {
+                    "items": [
+                        {
+                            "id": "6b86b273ff34fce1",
+                            "title": "第一条",
+                            "content": "正文一",
+                        },
+                        {
+                            "id": "d4735e3a265e16ee",
+                            "title": "第二条",
+                            "content": "正文二",
+                        },
+                    ]
+                }
+            )
+        )
         items = [
             self.mod.NewsItem("1", "First", "url-1", "one", 1, "123"),
             self.mod.NewsItem(
@@ -231,11 +275,16 @@ class NewsImageParsingTest(unittest.IsolatedAsyncioTestCase):
         sections = await plugin._build_sections_llm(["123"], {"123": items}, None)
 
         self.assertEqual(
-            sections[0].updates[0].image_url,
+            sections[0].updates[1].image_url,
             "https://clan.fastly.steamstatic.com/images/4437469/banner.png",
         )
+        self.assertEqual(sections[0].updates[0].image_url, "")
+        self.assertEqual([i.gid for i in sections[0].updates], ["1", "2"])
+        self.assertEqual(
+            [i.contents for i in sections[0].updates], ["正文一", "正文二"]
+        )
 
-    async def test_merged_llm_summary_keeps_all_source_chains_in_order(self):
+    async def test_per_announcement_llm_keeps_separate_source_chains(self):
         plugin = self._make_plugin()
         urls = [
             "https://clan.fastly.steamstatic.com/images/100/a.png",
@@ -244,16 +293,47 @@ class NewsImageParsingTest(unittest.IsolatedAsyncioTestCase):
             "https://clan.fastly.steamstatic.com/images/100/d.png",
         ]
         plugin._resolve_app_names = self._async_return({"123": "Game"})
-        plugin._cfg = lambda key, default=None: "{content}" if key == "llm_prompt" else default
-        plugin._call_llm = self._async_return("Summary")
+        plugin._cfg = lambda key, default=None: (
+            "{content}" if key == "llm_prompt" else default
+        )
+        plugin._call_llm = self._async_return(
+            json.dumps(
+                {
+                    "items": [
+                        {
+                            "id": "6b86b273ff34fce1",
+                            "title": "第一条",
+                            "content": "正文一",
+                        },
+                        {
+                            "id": "d4735e3a265e16ee",
+                            "title": "第二条",
+                            "content": "正文二",
+                        },
+                    ]
+                }
+            )
+        )
         items = [
             self.mod.NewsItem(
-                "1", "First", "url-1", f"[img]{urls[0]}[/img] [img]{urls[1]}[/img]",
-                1, "123", urls[0],
+                "1",
+                "First",
+                "url-1",
+                f"[img]{urls[0]}[/img] [img]{urls[1]}[/img]",
+                1,
+                "123",
+                urls[0],
+                tuple(urls[:2]),
             ),
             self.mod.NewsItem(
-                "2", "Second", "url-2", f"[img]{urls[2]}[/img] [img]{urls[3]}[/img]",
-                2, "123", urls[2],
+                "2",
+                "Second",
+                "url-2",
+                f"[img]{urls[2]}[/img] [img]{urls[3]}[/img]",
+                2,
+                "123",
+                urls[2],
+                tuple(urls[2:]),
             ),
         ]
 
@@ -261,7 +341,10 @@ class NewsImageParsingTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(
             plugin._item_image_candidates(sections[0].updates[0]),
-            urls,
+            urls[:2],
+        )
+        self.assertEqual(
+            plugin._item_image_candidates(sections[0].updates[1]), urls[2:]
         )
 
     @staticmethod
@@ -292,8 +375,8 @@ class NewsImageSelectionTest(unittest.IsolatedAsyncioTestCase):
         a_second = "https://clan.fastly.steamstatic.com/images/100/a-second.png"
         b_first = "https://clan.fastly.steamstatic.com/images/200/b-first.png"
         b_second = "https://clan.fastly.steamstatic.com/images/200/b-second.png"
-        image_a = object()
-        image_b = object()
+        image_a = type("Image", (), {"width": 400, "height": 200})()
+        image_b = type("Image", (), {"width": 400, "height": 200})()
         attempts = []
         a_started = asyncio.Event()
         b_started = asyncio.Event()
@@ -359,7 +442,7 @@ class NewsImageSelectionTest(unittest.IsolatedAsyncioTestCase):
     async def test_prefetch_shares_one_download_task_for_duplicate_url(self):
         plugin = self._make_plugin()
         shared_url = "https://clan.fastly.steamstatic.com/images/100/shared.png"
-        shared_image = object()
+        shared_image = type("Image", (), {"width": 400, "height": 200})()
         attempts = []
 
         async def download(url):
@@ -374,10 +457,22 @@ class NewsImageSelectionTest(unittest.IsolatedAsyncioTestCase):
                 "Game",
                 [
                     self.mod.NewsItem(
-                        "a", "Announcement A", "url-a", "body", 1, "100", shared_url,
+                        "a",
+                        "Announcement A",
+                        "url-a",
+                        "body",
+                        1,
+                        "100",
+                        shared_url,
                     ),
                     self.mod.NewsItem(
-                        "b", "Announcement B", "url-b", "body", 2, "100", shared_url,
+                        "b",
+                        "Announcement B",
+                        "url-b",
+                        "body",
+                        2,
+                        "100",
+                        shared_url,
                     ),
                 ],
             )
@@ -387,6 +482,96 @@ class NewsImageSelectionTest(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(result, {shared_url: shared_image})
         self.assertEqual(attempts, [shared_url])
+
+    async def test_prefetch_skips_candidate_that_exceeds_card_budget(self):
+        too_tall_url = "https://clan.fastly.steamstatic.com/images/100/too-tall.png"
+        usable_url = "https://clan.fastly.steamstatic.com/images/100/usable.png"
+        too_tall_image = type("Image", (), {"width": 50, "height": 23_000})()
+        usable_image = type("Image", (), {"width": 400, "height": 200})()
+        attempts = []
+
+        async def download(url):
+            attempts.append(url)
+            return too_tall_image if url == too_tall_url else usable_image
+
+        plugin = self._make_plugin()
+        plugin._download_image = download
+        sections = [
+            self.mod.AppSection(
+                "100",
+                "Game",
+                [
+                    self.mod.NewsItem(
+                        "a",
+                        "Announcement A",
+                        "url-a",
+                        "body",
+                        1,
+                        "100",
+                        too_tall_url,
+                        (too_tall_url, usable_url),
+                    )
+                ],
+            )
+        ]
+
+        result = await plugin._prefetch_images(sections)
+
+        self.assertEqual(result, {usable_url: usable_image})
+        self.assertEqual(attempts, [too_tall_url, usable_url])
+
+    async def test_render_retries_next_candidate_when_whole_card_exceeds_budget(self):
+        too_tall_url = "https://clan.fastly.steamstatic.com/images/100/too-tall.png"
+        usable_url = "https://clan.fastly.steamstatic.com/images/100/usable.png"
+        too_tall_image = type("Image", (), {"width": 50, "height": 22_000})()
+        usable_image = type("Image", (), {"width": 400, "height": 200})()
+        attempts = []
+        rendered_maps = []
+
+        async def download(url):
+            attempts.append(url)
+            return too_tall_image if url == too_tall_url else usable_image
+
+        plugin = self._make_plugin()
+        plugin._download_image = download
+        plugin._enable_app_headers = lambda: False
+        plugin._log_debug = lambda *args, **kwargs: None
+        plugin._render_card_sync = lambda *args: (
+            rendered_maps.append(args[4])
+            or (None if too_tall_url in args[4] else b"rendered")
+        )
+        sections = [
+            self.mod.AppSection(
+                "100",
+                "Game",
+                [
+                    self.mod.NewsItem(
+                        "a",
+                        "Announcement A",
+                        "url-a",
+                        "body",
+                        1,
+                        "100",
+                        too_tall_url,
+                        (too_tall_url, usable_url),
+                    )
+                ],
+            )
+        ]
+
+        with mock.patch.object(
+            self.mod.asyncio,
+            "get_running_loop",
+            return_value=_ImmediateExecutorLoop(),
+        ):
+            result = await plugin._render_card(sections, "2026/08/30 12:00", "")
+
+        self.assertEqual(result, b"rendered")
+        self.assertEqual(attempts, [too_tall_url, usable_url])
+        self.assertEqual(
+            [set(image_map) for image_map in rendered_maps],
+            [{too_tall_url}, {usable_url}],
+        )
 
 
 class NewsImageFallbackTest(unittest.TestCase):
@@ -517,6 +702,47 @@ class NewsImageFallbackTest(unittest.TestCase):
             [fixed_image],
         )
 
+    def test_announcement_title_preserves_source_brackets_or_absence(self):
+        plugin = self._make_plugin()
+        plugin._wrap_blocks = lambda text, font, color, max_width: [
+            self.mod.RenderBlock("text", text, font, color)
+        ]
+        titles = (
+            "【新皮肤】欢快拳击妮琪预览",
+            "普通更新标题",
+            "[New Skin] Preview",
+        )
+
+        for title in titles:
+            with self.subTest(title=title):
+                section = self.mod.AppSection(
+                    "100",
+                    "Game",
+                    [self.mod.NewsItem("a", title, "", "", 0, "100")],
+                )
+
+                blocks = plugin._build_section_blocks(
+                    section,
+                    796,
+                    _Font(26),
+                    _Font(18),
+                    (220, 220, 220),
+                    _Font(14),
+                    (140, 140, 140),
+                    (100, 180, 255),
+                    {},
+                    796,
+                    320,
+                    1000,
+                    1,
+                    {},
+                )
+
+                self.assertIn(
+                    title,
+                    [block.text for block in blocks if block.kind == "text"],
+                )
+
 
 class NewsImageLayoutTest(unittest.TestCase):
     @classmethod
@@ -554,9 +780,21 @@ class NewsImageLayoutTest(unittest.TestCase):
                 image = self.mod.PilImage.new("RGB", source_size, (0, 0, 0))
                 corner_draw = self.mod.ImageDraw.Draw(image)
                 corner_draw.rectangle((0, 0, 39, 39), fill=(255, 0, 0))
-                corner_draw.rectangle((source_size[0] - 40, 0, source_size[0] - 1, 39), fill=(0, 255, 0))
-                corner_draw.rectangle((0, source_size[1] - 40, 39, source_size[1] - 1), fill=(0, 0, 255))
-                corner_draw.rectangle((source_size[0] - 40, source_size[1] - 40, source_size[0] - 1, source_size[1] - 1), fill=(255, 255, 0))
+                corner_draw.rectangle(
+                    (source_size[0] - 40, 0, source_size[0] - 1, 39), fill=(0, 255, 0)
+                )
+                corner_draw.rectangle(
+                    (0, source_size[1] - 40, 39, source_size[1] - 1), fill=(0, 0, 255)
+                )
+                corner_draw.rectangle(
+                    (
+                        source_size[0] - 40,
+                        source_size[1] - 40,
+                        source_size[0] - 1,
+                        source_size[1] - 1,
+                    ),
+                    fill=(255, 255, 0),
+                )
 
                 scaled = plugin._scale_news_image(image, 796)
 
