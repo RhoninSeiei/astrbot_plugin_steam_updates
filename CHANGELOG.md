@@ -2,6 +2,11 @@
 
 本文档记录 `astrbot_plugin_steam_updates` 的版本变更
 
+## v1.5.2-fork.2
+
+### 兼容
+- Steam 独立 HTTPX 客户端接入 AstrBot 可选的网络观察接口。直连、代理回退和公告送达行为沿用原有规则。
+
 ## v1.5.2-fork.1
 
 ### 修复

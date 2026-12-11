@@ -64,6 +64,18 @@ CARD_WIDTH = 900
 CARD_HORIZONTAL_PADDING = 52
 
 
+def _new_http_client(**options: Any) -> httpx.AsyncClient:
+    client = httpx.AsyncClient(**options)
+    try:
+        from astrbot.core.utils.http_client_observers import observe_httpx_client
+
+        observe_httpx_client(client, component="plugin", target="generic")
+    except Exception:
+        # Observation is optional and must not change request handling.
+        pass
+    return client
+
+
 @dataclass
 class NewsItem:
     gid: str
@@ -541,12 +553,12 @@ class SteamUpdatePush(SubscriptionPollingMixin, SubscriptionMixin, Star):
 
         if mode in {"off", "reverse"}:
             self._log_debug("network", "client init", proxy_mode=mode, trust_env=False)
-            return httpx.AsyncClient(timeout=timeout, limits=limits, trust_env=False)
+            return _new_http_client(timeout=timeout, limits=limits, trust_env=False)
 
         if mode == "system":
             # Use OS/container proxy env such as HTTP_PROXY / HTTPS_PROXY.
             self._log_debug("network", "client init", proxy_mode=mode, trust_env=True)
-            return httpx.AsyncClient(timeout=timeout, limits=limits, trust_env=True)
+            return _new_http_client(timeout=timeout, limits=limits, trust_env=True)
 
         proxy_url = self._proxy_url()
         if not proxy_url:
@@ -554,12 +566,12 @@ class SteamUpdatePush(SubscriptionPollingMixin, SubscriptionMixin, Star):
                 "network",
                 "proxy_mode=custom but proxy_url is empty; fallback to direct",
             )
-            return httpx.AsyncClient(timeout=timeout, trust_env=False)
+            return _new_http_client(timeout=timeout, trust_env=False)
 
         masked = self._mask_proxy_url(proxy_url)
         try:
             self._log_debug("network", "client init", proxy_mode=mode, proxy=masked)
-            return httpx.AsyncClient(
+            return _new_http_client(
                 timeout=timeout,
                 limits=limits,
                 proxy=proxy_url,
@@ -572,7 +584,7 @@ class SteamUpdatePush(SubscriptionPollingMixin, SubscriptionMixin, Star):
                 proxy=masked,
                 error=exc,
             )
-            return httpx.AsyncClient(timeout=timeout, limits=limits, trust_env=False)
+            return _new_http_client(timeout=timeout, limits=limits, trust_env=False)
 
     def _http_client_signature(self) -> str:
         return f"{self._proxy_mode()}|{self._proxy_url()}"
@@ -679,7 +691,7 @@ class SteamUpdatePush(SubscriptionPollingMixin, SubscriptionMixin, Star):
                 max_connections=max(16, self._game_query_concurrency() * 2),
                 max_keepalive_connections=max(8, self._game_query_concurrency()),
             )
-            async with httpx.AsyncClient(
+            async with _new_http_client(
                 timeout=httpx.Timeout(10.0),
                 limits=fallback_limits,
                 **fallback_kwargs,
